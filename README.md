@@ -240,7 +240,7 @@ moonlight_theme.json    # опционально, если не хотите в�
 
 # Лицензия
 
-Предлагаю MIT — свободно используйте и модифицируйте. (Добавьте `LICENSE` файл с текстом MIT, если выкладываете на GitHub.)
+Предлагаю MIT — свободно используйте и модифицируйте.
 
 |------------------------------------------------------------|
 
@@ -510,6 +510,6 @@ Screenshots of GUI improvements are appreciated!
 
 # License
 
-Recommended: **MIT License** — free to use and modify.
-(Place the `LICENSE` file in the root directory.)
+**MIT License** — free to use and modify.
+
 
