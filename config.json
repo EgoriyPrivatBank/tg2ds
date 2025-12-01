@@ -1,0 +1,20 @@
+{
+  "telegram": {
+    "api_id": 21422573,
+    "api_hash": "ea4dca85fa462f99278e9d728084062e",
+    "channel_url": "https://t.me/+D4zwk5C9tNlmMzUy"
+  },
+  "discord": {
+    "webhook_url": "https://discord.com/api/webhooks/..."
+  },
+  "settings": {
+    "max_file_size_mb": 10,
+    "check_interval_seconds": 60,
+    "download_timeout_seconds": 30,
+    "discord_timeout_seconds": 30,
+    "download_retries": 2,
+    "send_retries": 2,
+    "retry_backoff_seconds": 2,
+    "mark_failed_as_processed": true
+  }
+}

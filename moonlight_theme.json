@@ -1,0 +1,12 @@
+{
+  "bg": "#0f1020",
+  "bg_secondary": "#17172b",
+  "accent": "#1f1730",
+  "highlight": "#f472b6",
+  "text": "#e6e6f0",
+  "text_dim": "#9aa0b2",
+  "success": "#2dd4bf",
+  "warning": "#f59e0b",
+  "error": "#ef4444",
+  "panel_radius": 10
+}
