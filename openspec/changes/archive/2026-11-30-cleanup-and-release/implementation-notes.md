@@ -82,3 +82,43 @@
 - **Линтер**: добавлен `pyproject.toml` с настройками ruff (line-length 120,
   набор правил, E501 отключён для `tg2ds.py`, где длинные строки — это Tk-виджеты)
   и `testpaths` для pytest.
+
+## Этап 5 — публикация обновления
+
+- PR #1 создан и смерджен в `main` (`c8c702f`), тег `v1.0.0` запушен.
+- Причина, по которой change не был архивирован на этапе 5: задачи 7 и 8 (открытие
+  репозитория и сборка) ещё не выполнены; архив в конце этапа 7.
+- Git-идентичность репозитория выставлена локально (`lead <lead@local>`), иначе
+  создание тега невозможно.
+
+## Этап 6 — открытие репозитория
+
+- Отчёт проверки: `secrets-scan.md`.
+- Подтверждение владельца «делай публичным» получено 2026-11-30.
+- Выполнено: `gh repo edit EgoriyPrivatBank/tg2ds --visibility public`.
+  Проверка: `gh repo view --json visibility` → `PUBLIC`.
+- Перевыпуск `api_id`/`api_hash` поручен владельцу; до его подтверждения считать
+  ключи из коммита `96410d5` действующими.
+
+## Этап 7 — сборка и релиз (Windows)
+
+- **Консольная сборка.** `client.start()` требует ввода телефона и кода в stdin,
+  поэтому `--windowed` исключён: вход был бы невозможен (см. `design.md`, решение 8).
+- Команда: `.venv\Scripts\pyinstaller --noconfirm --onefile --name tg2ds
+  --add-data "moonlight_theme.json;." tg2ds.py`. Результат: `dist\tg2ds.exe`,
+  18 776 918 байт.
+- Frozen-пути проверены запуском в пустом каталоге
+  (`%TEMP%\tg2ds-frozen-run`): `config.json` и `temp_media` созданы рядом с `.exe`,
+  после старта с заполненным конфигом рядом появился `session_name.session`.
+  `moonlight_theme.json` рядом не создавался — тема взята из ресурсов сборки.
+- Запуск без конфига: сообщение «Создан шаблон …», код возврата 0, трейсбека нет.
+- Запуск с незаполненным шаблоном: две понятные ошибки в stderr (`telegram.api_id`,
+  `discord.webhook_url`), код возврата 2.
+- Запуск с валидным тестовым конфигом: окно GUI живёт, ошибок в stderr нет.
+- В сборке нет `config.json` и `*.session`: `pyi-archive_viewer --list` показывает
+  только `moonlight_theme.json` из данных, секретных файлов нет.
+- SHA256: `391326483ae480574df9a4ab5c0da8263fefd7371ebaab929923efb4f1a8f9a7`,
+  файл `tg2ds.exe.sha256` совпадает.
+- Релиз: https://github.com/EgoriyPrivatBank/tg2ds/releases/tag/v1.0.0 —
+  `tg2ds.exe`, `tg2ds.exe.sha256`, `config.example.json`, инструкция и changelog.
+  GitHub подтвердил digest `sha256:39132648…` для загруженного exe.
