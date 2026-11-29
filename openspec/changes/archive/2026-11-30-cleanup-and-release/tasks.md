@@ -50,7 +50,7 @@
 
 - [x] 6.1 Обновить README (установка, настройка, запуск, сборка, релиз) — проверка: команды из README выполняются как написано
 - [x] 6.2 Разделить зависимости на `requirements.txt` и `requirements-dev.txt` — проверка: runtime-файл не содержит pyinstaller и pytest
-- [ ] 6.3 Записать итоги и архивировать change — проверка: `openspec validate cleanup-and-release` проходит, change в `openspec/changes/archive/`
+- [x] 6.3 Записать итоги и архивировать change — проверка: `openspec validate cleanup-and-release` проходит, change в `openspec/changes/archive/`
 - [x] 6.4 Push ветки и Pull Request с описанием по пунктам — проверка: `gh pr view` показывает открытый PR, CI/тесты зелёные
 - [x] 6.5 Merge в `main` и тег `v1.0.0` — проверка: `git tag -l` содержит `v1.0.0`, `gh pr view` показывает merged
 
