@@ -1,0 +1,20 @@
+{
+  "telegram": {
+    "api_id": 0,
+    "api_hash": "ВАШ_API_HASH",
+    "channel_url": "https://t.me/имя_канала_или_ссылка"
+  },
+  "discord": {
+    "webhook_url": "https://discord.com/api/webhooks/ВАШ_ID/ВАШ_ТОКЕН"
+  },
+  "settings": {
+    "max_file_size_mb": 10,
+    "check_interval_seconds": 60,
+    "download_timeout_seconds": 30,
+    "discord_timeout_seconds": 30,
+    "download_retries": 2,
+    "send_retries": 2,
+    "retry_backoff_seconds": 2,
+    "mark_failed_as_processed": true
+  }
+}
