@@ -8,24 +8,47 @@ pip install telethon aiohttp pillow
 import asyncio
 import os
 import json
+import queue
+import shutil
+import sys
 import time
 import traceback
 import threading
 from datetime import datetime
 from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
 from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument
 import aiohttp
 import tkinter as tk
-from tkinter import ttk, scrolledtext
-from PIL import Image, ImageTk
-import io
-import sys
+from tkinter import scrolledtext
 import argparse
+
+__version__ = "1.0.0"
+
+# --------------------
+# Paths
+# --------------------
+# config.json, progress.json, session_name.session and temp_media live next to the
+# application, not next to the current working directory. See design.md, decision 2.
+def app_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+def resource_path(name):
+    # PyInstaller unpacks read-only resources into sys._MEIPASS.
+    base = getattr(sys, '_MEIPASS', None) or app_dir()
+    return os.path.join(base, name)
+
+def app_path(name):
+    return os.path.join(app_dir(), name)
 
 # --------------------
 # Helpers
 # --------------------
 def safe_int(value, default=None):
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except Exception:
@@ -34,6 +57,21 @@ def safe_int(value, default=None):
 def ensure_dir(path):
     if not os.path.exists(path):
         os.makedirs(path, exist_ok=True)
+
+def mask_secret(text, *secrets):
+    """Replace secret substrings (webhook, api_hash) before text reaches a log."""
+    text = str(text)
+    for secret in secrets:
+        if secret and len(str(secret)) > 6:
+            text = text.replace(str(secret), str(secret)[:4] + "****")
+    return text
+
+class ConfigError(Exception):
+    """Configuration problem that the user has to fix."""
+
+    def __init__(self, problems):
+        self.problems = problems
+        super().__init__("; ".join(problems))
 
 # --------------------
 # Default files
@@ -72,6 +110,73 @@ DEFAULT_THEME = {
     "panel_radius": 10
 }
 
+# settings key -> (default, minimum). Missing or out-of-range values fall back to default.
+SETTINGS_SPEC = {
+    "max_file_size_mb": (10, 1),
+    "check_interval_seconds": (60, 1),
+    "download_timeout_seconds": (30, 1),
+    "discord_timeout_seconds": (30, 1),
+    "download_retries": (2, 1),
+    "send_retries": (2, 1),
+    "retry_backoff_seconds": (2, 0),
+}
+
+TRUE_STRINGS = ("1", "true", "yes", "on", "да")
+
+def coerce_bool(value, default=True):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in TRUE_STRINGS:
+            return True
+        if text in ("0", "false", "no", "off", "нет"):
+            return False
+    return default
+
+def normalize_settings(raw, warn):
+    """Return settings with ints coerced; invalid values fall back with a warning."""
+    settings = {}
+    for key, (default, minimum) in SETTINGS_SPEC.items():
+        number = safe_int(raw.get(key, default))
+        if number is None or number < minimum:
+            if key in raw:
+                warn(f"settings.{key}={raw[key]!r} is not a valid number >= {minimum}, "
+                     f"using {default}")
+            number = default
+        settings[key] = number
+    settings["mark_failed_as_processed"] = coerce_bool(
+        raw.get("mark_failed_as_processed", True))
+    return settings
+
+def validate_config(cfg):
+    """Return a list of human-readable problems with the required config fields."""
+    problems = []
+    telegram = cfg.get("telegram")
+    discord = cfg.get("discord")
+    if not isinstance(telegram, dict):
+        problems.append("missing section 'telegram'")
+    if not isinstance(discord, dict):
+        problems.append("missing section 'discord'")
+    if isinstance(telegram, dict):
+        api_id = safe_int(telegram.get("api_id"))
+        if api_id is None or api_id <= 0:
+            problems.append("telegram.api_id must be a positive integer "
+                            "(number, no quotes), got %r" % (telegram.get("api_id"),))
+        api_hash = telegram.get("api_hash")
+        if not isinstance(api_hash, str) or len(api_hash.strip()) < 8:
+            problems.append("telegram.api_hash must be a non-empty string from my.telegram.org")
+        channel = telegram.get("channel_url")
+        if not isinstance(channel, str) or not channel.strip():
+            problems.append("telegram.channel_url must be a channel username or link")
+    if isinstance(discord, dict):
+        webhook = discord.get("webhook_url")
+        if not isinstance(webhook, str) or not webhook.strip().startswith("https://"):
+            problems.append("discord.webhook_url must be a full https:// webhook URL")
+    return problems
+
 # --------------------
 # Statistics
 # --------------------
@@ -96,28 +201,32 @@ class Statistics:
 # GUI (Moonlight)
 # --------------------
 class MoonlightGUI:
-    def __init__(self, root, bot, theme_path='moonlight_theme.json'):
+    def __init__(self, root, bot, theme_path=None):
         self.root = root
         self.bot = bot
         self.root.title("TG → Discord Media Forwarder — Moonlight")
-        self.theme_path = theme_path
+        self.theme_path = theme_path or resource_path('moonlight_theme.json')
         self.colors = DEFAULT_THEME.copy()
         self.load_theme()
         self.build_ui()
 
     def load_theme(self):
-        # create default theme file if missing
-        try:
-            if not os.path.exists(self.theme_path):
-                with open(self.theme_path, 'w', encoding='utf-8') as f:
+        path = self.theme_path
+        if not os.path.exists(path):
+            # frozen build: bundled theme is read-only in _MEIPASS, keep user copy beside the app
+            path = app_path('moonlight_theme.json')
+            self.theme_path = path
+            if not os.path.exists(path):
+                with open(path, 'w', encoding='utf-8') as f:
                     json.dump(self.colors, f, indent=2, ensure_ascii=False)
-            else:
-                with open(self.theme_path, 'r', encoding='utf-8') as f:
-                    loaded = json.load(f)
-                # overlay: accept missing keys
-                for k, v in DEFAULT_THEME.items():
-                    if k in loaded:
-                        self.colors[k] = loaded[k]
+                return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            # overlay: accept missing keys
+            for k, v in DEFAULT_THEME.items():
+                if k in loaded:
+                    self.colors[k] = loaded[k]
         except Exception as e:
             print("Failed to load theme, using defaults:", e)
 
@@ -244,24 +353,22 @@ class MoonlightGUI:
 # Bot Controller
 # --------------------
 class BotController:
-    def __init__(self, config_path='config.json'):
-        self.config_path = config_path
-        self.progress_file = 'progress.json'
-        self.temp_folder = 'temp_media'
+    def __init__(self, config_path=None):
+        self.config_path = config_path or app_path('config.json')
+        self.progress_file = app_path('progress.json')
+        self.temp_folder = app_path('temp_media')
+        self.session_path = app_path('session_name')
         ensure_dir(self.temp_folder)
         self.config = {}
         self.load_config()
+        self.clean_temp_folder()
         self.processed_messages = self.load_progress()
         self.stats = Statistics()
 
         # Telethon client
         api_id = safe_int(self.config['telegram'].get('api_id'))
         api_hash = self.config['telegram'].get('api_hash')
-        if api_id is None or not api_hash:
-            print("Config error: set telegram.api_id (int) and telegram.api_hash in config.json")
-            raise SystemExit(1)
-
-        self.client = TelegramClient('session_name', api_id, api_hash)
+        self.client = TelegramClient(self.session_path, api_id, api_hash)
 
         self.running = False
         self.loop = None
@@ -272,39 +379,58 @@ class BotController:
         self.gui = gui
 
     def load_config(self):
+        """Load config.json: create a template when missing, raise ConfigError when invalid."""
         if not os.path.exists(self.config_path):
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
-            print(f"Создан пример {self.config_path}. Заполни его и перезапусти.")
+            example = resource_path('config.example.json')
+            source = example if os.path.exists(example) else DEFAULT_CONFIG
+            if example == source:
+                shutil.copyfile(example, self.config_path)
+            else:
+                with open(self.config_path, 'w', encoding='utf-8') as f:
+                    json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
+            print(f"Создан шаблон {self.config_path}. Заполни api_id, api_hash, "
+                  f"channel_url и webhook_url, затем запусти снова.")
             raise SystemExit(0)
 
         try:
             with open(self.config_path, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
-            # basic validation / defaults
-            if 'telegram' not in cfg or 'discord' not in cfg:
-                raise ValueError("config.json must contain 'telegram' and 'discord' sections")
-            # coerce api_id if string
-            api_id = safe_int(cfg['telegram'].get('api_id'))
-            if api_id is None:
-                # maybe user left string: try to strip quotes
-                try:
-                    api_id = int(str(cfg['telegram'].get('api_id')).strip())
-                except Exception:
-                    api_id = None
-            cfg['telegram']['api_id'] = api_id
-            # ensure settings
-            cfg['settings'] = cfg.get('settings', {})
-            for k, v in DEFAULT_CONFIG['settings'].items():
-                if k not in cfg['settings']:
-                    cfg['settings'][k] = v
-            self.config = cfg
-        except Exception as e:
-            print("Failed to load config.json:", e)
-            traceback.print_exc()
-            raise SystemExit(1)
+        except (OSError, ValueError) as e:
+            raise ConfigError([f"не удалось прочитать {self.config_path}: {e}"])
+
+        if not isinstance(cfg, dict):
+            raise ConfigError([f"{self.config_path}: ожидался JSON-объект верхнего уровня"])
+
+        problems = validate_config(cfg)
+        if problems:
+            raise ConfigError(problems)
+
+        cfg['telegram'] = dict(cfg['telegram'])
+        cfg['telegram']['api_id'] = safe_int(cfg['telegram'].get('api_id'))
+        cfg['settings'] = normalize_settings(cfg.get('settings') or {},
+                                            lambda m: print(f"[WARNING] {m}"))
+        self.config = cfg
 
     # robust progress load/save
+    def clean_temp_folder(self):
+        """Drop leftovers from a previous run (crashed download, killed process)."""
+        removed = 0
+        try:
+            names = [n for n in os.listdir(self.temp_folder)
+                     if os.path.isfile(os.path.join(self.temp_folder, n))]
+        except OSError as e:
+            self._log_local(f"Failed to inspect temp_media: {e}", 'warning')
+            return 0
+        for name in names:
+            try:
+                os.remove(os.path.join(self.temp_folder, name))
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            self._log_local(f"Removed {removed} leftover temp file(s)", 'warning')
+        return removed
+
     def load_progress(self):
         if os.path.exists(self.progress_file):
             try:
@@ -593,11 +719,21 @@ class BotController:
 # main
 # --------------------
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-nogui", action="store_true")
+    parser = argparse.ArgumentParser(description="Telegram -> Discord media forwarder")
+    parser.add_argument("-nogui", action="store_true", help="run without the GUI window")
+    parser.add_argument("--config", default=None, help="path to config.json")
+    parser.add_argument("--version", action="version", version=f"tg2ds {__version__}")
     args = parser.parse_args()
 
-    bot = BotController()
+    try:
+        bot = BotController(args.config)
+    except ConfigError as e:
+        print(f"Ошибка конфигурации ({args.config or app_path('config.json')}):",
+              file=sys.stderr)
+        for problem in e.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        print("Исправь файл и запусти снова.", file=sys.stderr)
+        return 2
 
     if args.nogui:
         class DummyGUI:
@@ -616,12 +752,13 @@ def main():
         except KeyboardInterrupt:
             bot.stop_bot()
             print("\nStopped by user")
-        return
+        return 0
 
     root = tk.Tk()
     gui = MoonlightGUI(root, bot)
     bot.set_gui(gui)
     root.mainloop()
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
