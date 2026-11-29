@@ -1,94 +1,45 @@
 # TG → Discord Media Forwarder (Moonlight)
 
-Лёгкий и надёжный форвардер медиа из Telegram в Discord с удобным GUI в стиле **Moonlight** (тёмная тема с розово-фиолетовыми акцентами). Этот README объясняет, как установить, настроить и запустить проект, какие бывают ошибки и как их лечить, а также как менять тему и управлять ботом.
+Пересылает медиа (фото, видео, документы) из Telegram-канала в Discord через вебхук.
+Десктопное приложение под Windows с окном в тёмной теме Moonlight и режимом без GUI.
 
----
+## Что нужно
 
-## Содержание
+- Windows 10/11 (сборка `.exe` только под Windows) или Python 3.9+ на любой ОС.
+- `api_id` и `api_hash` из [my.telegram.org](https://my.telegram.org) → API development tools.
+- Вебхук Discord: настройки канала → Интеграции → Вебхуки → скопировать URL.
+- Доступ к каналу: ваш аккаунт должен быть подписан на канал (в том числе на приватный
+  по инвайт-ссылке).
 
-* Что делает проект
-* Быстрый старт
-* Структура файлов
-* Пример `config.json` и объяснение полей
-* Как изменить тему (Moonlight)
-* Команды / управление ботом
-* Частые ошибки и способы их решения
-* Советы по безопасности и .gitignore
-* Возможные улучшения / баги и ограничения
-* Лицензия и вклад
+## Установка
 
----
-
-# Что делает проект
-
-* Складывает медиа (фото, видео, документы) из указанного Telegram-канала и пересылает их в Discord через вебхук.
-* GUI в тёмной теме (Moonlight) показывает лог, текущий обрабатываемый файл и статистику.
-* Обрабатывает историю канала + следит за новыми сообщениями.
-* Защищён от подвисаний: таймауты, retries, атомарная запись прогресса, удаление временных файлов.
-
----
-
-# Быстрый старт
-
-1. Клонируйте репозиторий:
-
-```bash
-git clone https://github.com/yourname/tg2ds-moonlight.git
-cd tg2ds-moonlight
+```powershell
+git clone https://github.com/EgoriyPrivatBank/tg2ds.git
+cd tg2ds
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
-2. Установите зависимости:
+`requirements.txt` — только то, что нужно для запуска. Для тестов, линта и сборки:
 
-```bash
-pip install telethon aiohttp pillow
+```powershell
+.venv\Scripts\pip install -r requirements-dev.txt
 ```
 
-3. Запустите впервые — скрипт создаст шаблон `config.json` и `moonlight_theme.json` (если их нет):
+## Настройка
 
-```bash
-python tg2ds.py
-```
-
-Заполните `config.json` реальными значениями (см. ниже).
-
-4. Запуск:
-
-* С GUI:
-
-```bash
-python tg2ds.py
-```
-
-* Без GUI (в терминале/на сервере):
-
-```bash
-python tg2ds.py -nogui
-```
-
----
-
-# Структура файлов (важные)
-
-* `tg2ds.py` — основной скрипт.
-* `config.json` — настройки (telegram, discord, параметры).
-* `progress.json` — прогресс (список обработанных сообщений). Генерируется автоматически.
-* `temp_media/` — временные файлы при скачивании.
-* `moonlight_theme.json` — цвета и параметры темы (можно редактировать).
-* `README.md` — этот файл.
-
----
-
-# Пример `config.json` и объяснение полей
+При первом запуске рядом с приложением создаётся `config.json` — копия
+`config.example.json`. Заполните его и запустите снова.
 
 ```json
 {
   "telegram": {
     "api_id": 1234567,
-    "api_hash": "abcdef0123456789abcdef0123456789",
+    "api_hash": "0123456789abcdef0123456789abcdef",
     "channel_url": "https://t.me/your_channel"
   },
   "discord": {
-    "webhook_url": "https://discord.com/api/webhooks/..."
+    "webhook_url": "https://discord.com/api/webhooks/123456/token"
   },
   "settings": {
     "max_file_size_mb": 10,
@@ -103,413 +54,132 @@ python tg2ds.py -nogui
 }
 ```
 
-**Ключевые моменты:**
+| Поле | Тип | По умолчанию | Смысл |
+|---|---|---|---|
+| `telegram.api_id` | целое > 0 | — | из my.telegram.org, без кавычек |
+| `telegram.api_hash` | строка | — | из my.telegram.org |
+| `telegram.channel_url` | строка | — | `https://t.me/name`, `@name` или инвайт-ссылка |
+| `discord.webhook_url` | строка `https://` | — | полный URL вебхука |
+| `max_file_size_mb` | целое ≥ 1 | 10 | большие файлы пропускаются и не помечаются обработанными |
+| `check_interval_seconds` | целое ≥ 1 | 60 | период heartbeat в режиме слежения |
+| `download_timeout_seconds` | целое ≥ 1 | 30 | таймаут одной попытки скачивания |
+| `discord_timeout_seconds` | целое ≥ 1 | 30 | таймаут одной попытки отправки |
+| `download_retries` | целое ≥ 1 | 2 | попыток скачивания |
+| `send_retries` | целое ≥ 1 | 2 | попыток отправки |
+| `retry_backoff_seconds` | целое ≥ 0 | 2 | пауза между попытками, растёт линейно |
+| `mark_failed_as_processed` | bool | true | `true` — при ошибке сообщение больше не повторяется; `false` — повтор при следующем запуске |
 
-* `telegram.api_id` — **число**, без кавычек. Берётся на [https://my.telegram.org](https://my.telegram.org).
-* `telegram.api_hash` — строка.
-* `discord.webhook_url` — полный URL вебхука Discord.
-* `max_file_size_mb` — файл больше этого размера будет пропущен.
-* `download_timeout_seconds` / `discord_timeout_seconds` — таймауты для операций.
-* `download_retries` / `send_retries` — сколько попыток повторить операцию.
-* `mark_failed_as_processed` — если `true`, при ошибке скачивания/отправки сообщение помечается обработанным (чтобы бот не застревал на нём).
+Строковые числа (`"max_file_size_mb": "10"`) принимаются, нечисловые значения
+заменяются значениями по умолчанию с предупреждением в логе. Файл в кодировке UTF-8,
+BOM допускается.
 
----
+## Запуск
 
-# Как изменить тему (Moonlight)
-
-Тема хранится в файле `moonlight_theme.json`. Пример содержимого:
-
-```json
-{
-  "bg": "#0f1020",
-  "bg_secondary": "#17172b",
-  "accent": "#1f1730",
-  "highlight": "#f472b6",
-  "text": "#e6e6f0",
-  "text_dim": "#9aa0b2",
-  "success": "#2dd4bf",
-  "warning": "#f59e0b",
-  "error": "#ef4444",
-  "panel_radius": 10
-}
+```powershell
+.venv\Scripts\python tg2ds.py            # с окном
+.venv\Scripts\python tg2ds.py -nogui     # только консоль (сервер, планировщик)
+.venv\Scripts\python tg2ds.py --config D:\bots\config.json
+.venv\Scripts\python tg2ds.py --version
 ```
 
-* Изменяйте `highlight` для розово-фиолетового акцента.
-* После правки темы перезапустите приложение (загрузка темы происходит при старте).
+Первый вход в Telegram интерактивный: в терминале приложение спросит телефон, код
+из Telegram и, если задан, пароль двухфакторной аутентификации. Поэтому сборка
+консольная — в `--windowed` варианте ввести код негде. После входа рядом с приложением
+появляется `session_name.session`, повторный вход не требуется.
 
----
+Остановка: кнопка «Стоп» в окне или `Ctrl+C` в консоли. Перезапуск: кнопка
+«Перезапустить» — предыдущий цикл сначала завершается, второй не стартует.
 
-# Управление ботом / Команды
+## Файлы рядом с приложением
 
-* GUI:
+| Файл | Назначение |
+|---|---|
+| `config.json` | настройки, не коммитится |
+| `session_name.session` | сессия Telegram, не коммитится и не переносится на другой ПК |
+| `progress.json` | ID обработанных сообщений |
+| `temp_media/` | временные файлы, очищается при старте |
+| `moonlight_theme.json` | цвета интерфейса, создаётся при первом запуске |
 
-  * **? Старт** — запускает обработку (сканирование истории + слежение за новыми сообщениями).
-  * **? Стоп** — останавливает бота (финиширует текущую операцию и выходит из цикла).
-  * **?? Перезапустить** — перезапуск процесса.
-* CLI:
+В собранном `.exe` эти файлы лежат рядом с `.exe`, а не в каталоге запуска.
+Встроенная тема читается из ресурсов сборки, пользовательская копия — рядом с `.exe`.
 
-  * `python tg2ds.py -nogui` — запуск без GUI (лог в консоли).
-  * `Ctrl+C` — остановить процесс в терминале.
+## Тема
 
----
+Цвета берутся из `moonlight_theme.json`. Отсутствующие ключи заменяются значениями по
+умолчанию, лишние игнорируются. Изменения применяются после перезапуска.
 
-# Частые ошибки и способы их решения
+## Тесты и линт
 
-### `json.decoder.JSONDecodeError` при загрузке `progress.json`
-
-Причина: файл был повреждён (например, прерывание записи).
-Решение: скрипт при следующем запуске автоматически переименует повреждённый файл в `progress.json.corrupt.TIMESTAMP` и продолжит с пустым прогрессом. Если нужно восстановить — откройте `.corrupt.*` в текстовом редакторе и попытайтесь поправить JSON (массив ID).
-
-### `FileNotFoundError: config.json`
-
-Скрипт создаёт шаблон при первом запуске. Заполните `config.json` и перезапустите.
-
-### `ValueError: invalid literal for int() with base 10: 'YOUR_API_ID'`
-
-`api_id` указан как строка или заглушка. Поменяйте на число (без кавычек).
-
-### Белый фон / тема не применена
-
-* Проверьте, что `moonlight_theme.json` присутствует и корректный JSON.
-* Перезапустите GUI.
-* Убедитесь, что при сборке GUI вызывается загрузка темы (обычно встроено в `MoonlightGUI`).
-
-### Скачивание или отправка зависает
-
-* Отрегулируйте `download_timeout_seconds` и `discord_timeout_seconds` в `config.json`.
-* Проверьте сетевое соединение и доступность Discord webhook.
-* Посмотрите лог (в GUI или консоли) — там будут таймауты/ошибки.
-
-### Discord возвращает 401/403/404
-
-* Проверьте `discord.webhook_url`. Убедитесь, что вебхук не удалён и имеет права.
-* Для отправки в приватный канал убедитесь, что вебхук соответствует каналу, который вы хотите использовать.
-
-### Большие файлы пропускаются
-
-* Если файл превышает `max_file_size_mb`, он будет пропущен и учтён в статистике. Увеличьте лимит в конфиге, если нужно, но учтите, что большие файлы дольше скачиваются и отправляются.
-
----
-
-# Советы по безопасности
-
-* **Никогда** не коммитьте `config.json`, если он содержит реальные `api_hash` или `webhook_url`.
-* Добавьте в `.gitignore`:
-
-```
-config.json
-progress.json
-temp_media/
-session_name.session
+```powershell
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\ruff.exe check .
 ```
 
-* Webhook — секретный URL. Храните его безопасно.
+Тесты не ходят в сеть: Telegram-сообщения, HTTP-сессия и GUI подменяются заглушками.
+
+## Сборка `.exe` (Windows)
+
+```powershell
+.venv\Scripts\pyinstaller --onefile --name tg2ds --add-data "moonlight_theme.json;." tg2ds.py
+Get-FileHash dist\tg2ds.exe -Algorithm SHA256
+```
+
+- `--onefile` — один файл; разделитель в `--add-data` на Windows — `;`.
+- Не добавляйте `--windowed`: вход в Telegram требует ввода в терминале.
+- `config.json` и `*.session` в сборку не попадают.
+- Антивирус или SmartScreen могут предупреждать о неподписанном файле — это ожидаемо
+  для PyInstaller.
+
+## Релиз
+
+1. Обновите `docs/CHANGELOG.md`, поставьте тег `vX.Y.Z` (semver).
+2. Соберите `.exe` (см. выше) и посчитайте SHA256.
+3. Создайте релиз:
+
+```powershell
+gh release create v1.0.0 dist\tg2ds.exe dist\tg2ds.exe.sha256 --notes-file docs/CHANGELOG.md
+```
+
+В релиз кладутся `tg2ds.exe`, `tg2ds.exe.sha256`, список изменений и короткая
+инструкция: скачать, переименовать `config.example.json` в `config.json`, заполнить
+`api_id`, `api_hash`, `channel_url`, `webhook_url`, запустить.
+
+## Ограничения
+
+- Пересылаются фото, видео и документы с `image/*`, `video/*`,
+  `application/octet-stream`. Голосовые (`audio/ogg`), стикеры и аудио не пересылаются.
+- Discord ограничивает размер вложения (обычно 10 МБ без буста): держите
+  `max_file_size_mb` не больше лимита вашего сервера.
+- При каждом запуске история канала перечитывается с начала; уже обработанные
+  сообщения отсеиваются по `progress.json`. `progress.json` не обрезается.
+- `mark_failed_as_processed: true` (по умолчанию) означает «одна попытка на сообщение»:
+  после ошибки сообщение не повторяется. Поставьте `false`, если нужны повторы.
+
+## Безопасность
+
+- `config.json` и `*.session` не коммитятся — они в `.gitignore`.
+- `api_hash` и `webhook_url` — секреты. В логах они маскируются.
+- Если ключи попали в чужой доступ, перевыпустите их в my.telegram.org и создайте
+  новый вебхук.
+
+## Лицензия
+
+MIT, см. [LICENSE](LICENSE).
 
 ---
 
-# Возможные баги / ограничения
+## English summary
 
-* Некоторые типы медиа (особые форматы, стрим-медиа) могут не скачиваться корректно — код фильтрует по `mime_type`.
-* Если Telegram изменит API/формат, могут потребоваться обновления зависимостей/кода.
-* GUI — простой и лёгкий; при желании можно добавить предпросмотр миниатюр, редактирование конфигурации в UI и пр.
+Telegram → Discord media forwarder with a Moonlight-themed Tk GUI and a `-nogui` mode.
+Single-module Python app; needs `telethon` and `aiohttp`.
 
----
-
-# Как помочь / внести вклад
-
-1. Форкните репозиторий.
-2. Сделайте ветку: `feature/your-feature`.
-3. Напишите тесты/описание изменений.
-4. Откройте PR с описанием и скриншотами (если UI).
-
----
-
-# Пример `.gitignore`
-
-```
-__pycache__/
-*.pyc
-config.json
-progress.json
-temp_media/
-session_name.session
-moonlight_theme.json    # опционально, если не хотите выкладывать тему
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python tg2ds.py
 ```
 
----
-
-# Лицензия
-
-Предлагаю MIT — свободно используйте и модифицируйте.
-
-|------------------------------------------------------------|
-
-# TG → Discord Media Forwarder (Moonlight)
-
-A lightweight and reliable media forwarder from **Telegram ? Discord**, featuring a modern **Moonlight dark-theme GUI** with clean stats, logging, and real-time media tracking.
-This README explains installation, configuration, usage, common errors, theme customization, and bot commands.
-
----
-
-## Table of Contents
-
-* Overview
-* Quick Start
-* Project Structure
-* `config.json` example and field explanation
-* Editing the Moonlight Theme
-* Bot Controls & Commands
-* Common Errors & Fixes
-* Security Tips & .gitignore
-* Known Issues & Limitations
-* Contributing
-* License
-
----
-
-# Overview
-
-This project automatically forwards media from a Telegram channel to a Discord server using a webhook.
-
-Features:
-
-* Forwards photos, videos, documents, GIFs, voice messages.
-* GUI with real-time stats, logs, and current media preview.
-* Processes full channel history + listens for new messages.
-* Timeout protection, retries, safe progress saving.
-* Dark Moonlight UI theme (fully customizable).
-
----
-
-# Quick Start
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/yourname/tg2ds-moonlight.git
-cd tg2ds-moonlight
-```
-
-### 2. Install dependencies
-
-```bash
-pip install telethon aiohttp pillow
-```
-
-### 3. First launch (will generate `config.json` and `moonlight_theme.json`)
-
-```bash
-python tg2ds.py
-```
-
-Fill out the configuration file (see below).
-
-### 4. Start the bot
-
-* With GUI:
-
-```bash
-python tg2ds.py
-```
-
-* Without GUI (server/CLI mode):
-
-```bash
-python tg2ds.py -nogui
-```
-
----
-
-# Project Structure
-
-* `tg2ds.py` — main script
-* `config.json` — user configuration
-* `progress.json` — auto-generated progress storage
-* `temp_media/` — temporary media folder
-* `moonlight_theme.json` — GUI color scheme
-* `README.md` — documentation
-
----
-
-# `config.json` example
-
-```json
-{
-  "telegram": {
-    "api_id": 1234567,
-    "api_hash": "abcdef0123456789abcdef0123456789",
-    "channel_url": "https://t.me/your_channel"
-  },
-  "discord": {
-    "webhook_url": "https://discord.com/api/webhooks/..."
-  },
-  "settings": {
-    "max_file_size_mb": 10,
-    "check_interval_seconds": 60,
-    "download_timeout_seconds": 30,
-    "discord_timeout_seconds": 30,
-    "download_retries": 2,
-    "send_retries": 2,
-    "retry_backoff_seconds": 2,
-    "mark_failed_as_processed": true
-  }
-}
-```
-
-### Important Notes:
-
-* `api_id` **must be an integer**, not a string.
-* `api_hash` must match your Telegram app.
-* `webhook_url` must be a valid Discord webhook.
-* `max_file_size_mb` controls media size forwarding limit.
-* `mark_failed_as_processed: true` prevents the bot from getting stuck on corrupted media.
-
----
-
-# Editing the Moonlight Theme
-
-The UI theme is stored in `moonlight_theme.json`. Example:
-
-```json
-{
-  "bg": "#0f1020",
-  "bg_secondary": "#17172b",
-  "accent": "#1f1730",
-  "highlight": "#f472b6",
-  "text": "#e6e6f0",
-  "text_dim": "#9aa0b2",
-  "success": "#2dd4bf",
-  "warning": "#f59e0b",
-  "error": "#ef4444",
-  "panel_radius": 10
-}
-```
-
-To change the style:
-
-1. Edit the JSON.
-2. Restart the GUI.
-
-You can customize any color (accent, highlight, main background, etc.).
-
----
-
-# Bot Controls & Commands
-
-### GUI buttons
-
-* **? Start** — begin processing (history + new messages)
-* **? Stop** — gracefully stops the bot
-* **?? Restart** — restarts the process
-
-### CLI
-
-Run without GUI:
-
-```bash
-python tg2ds.py -nogui
-```
-
-Stop in terminal:
-
-```
-Ctrl + C
-```
-
----
-
-# Common Errors & Fixes
-
-### **? JSONDecodeError in `progress.json`**
-
-Cause: progress file was corrupted (e.g., sudden power loss).
-Fix: the script automatically renames it to `progress.json.corrupt.TIMESTAMP` and starts fresh.
-
-### **? `FileNotFoundError: config.json`**
-
-The script generates a default config on first run.
-Fill it out and relaunch.
-
-### **? `ValueError: invalid literal for int() with base 10: 'YOUR_API_ID'`**
-
-`api_id` is still a string.
-Use a number:
-
-```json
-"api_id": 123456
-```
-
-### **? White GUI theme**
-
-* Missing or broken `moonlight_theme.json`
-* Theme failed to load
-* Bad JSON syntax in theme file
-
-### **? Discord 401/403/404**
-
-* Webhook removed
-* Wrong channel
-* No permission to send media
-
-### **? Large files not forwarded**
-
-Increase:
-
-```json
-"max_file_size_mb": 50
-```
-
-But note that large files take more time to download and upload.
-
----
-
-# Security Tips
-
-Do **NOT** commit sensitive files to GitHub:
-
-Add this to `.gitignore`:
-
-```
-config.json
-progress.json
-temp_media/
-session_name.session
-```
-
-Sensitive data:
-
-* Telegram API hash
-* Discord webhook URL
-* Session files
-
----
-
-# Known Issues & Limitations
-
-* Some Telegram media types (streaming video, paid content, premium stickers) cannot be forwarded.
-* Bad JSON themes may break GUI loading.
-* Telegram API rate limits occasionally delay downloads.
-* Very large channels may require higher timeouts.
-
----
-
-# Contributing
-
-1. Fork the repo.
-2. Create a feature branch:
-
-   ```
-   git checkout -b feature/your-feature
-   ```
-3. Make changes and add tests if necessary.
-4. Open a Pull Request.
-
-Screenshots of GUI improvements are appreciated!
-
----
-
-# License
-
-**MIT License** — free to use and modify.
-
-
+Fill in `config.json` (created from `config.example.json` on first run): `api_id`,
+`api_hash`, `channel_url`, `webhook_url`. The first Telegram login is interactive, so the
+Windows build is a console `.exe` (see the build section above). Tests: `pytest -q`.
+License: MIT.

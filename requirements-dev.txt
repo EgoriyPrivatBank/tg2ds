@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# tests and linting
+pytest>=7
+ruff>=0.6
+
+# Windows build
+pyinstaller>=6

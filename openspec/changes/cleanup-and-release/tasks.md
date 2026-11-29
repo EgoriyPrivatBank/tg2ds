@@ -40,16 +40,16 @@
 
 ## 5. Тестирование (этап 4)
 
-- [ ] 5.1 Чистый venv и установка зависимостей — проверка: `python -m venv .venv && .venv\Scripts\pip install -r requirements.txt -r requirements-dev.txt` без ошибок
-- [ ] 5.2 Статика: `python -m py_compile tg2ds.py` и `ruff check .` — проверка: обе команды с кодом 0
-- [ ] 5.3 Тесты конфигурации — проверка: `python -m pytest -q` проходит
-- [ ] 5.4 Тесты ретраев, размера файлов и ошибок с заглушками Telegram и Discord — проверка: `python -m pytest -q` проходит
-- [ ] 5.5 Зафиксировать в отчёте, что нельзя проверить без реальных ключей — проверка: в отчёте есть явный список непроверенного
+- [x] 5.1 Чистый venv и установка зависимостей — проверка: `python -m venv .venv && .venv\Scripts\pip install -r requirements.txt -r requirements-dev.txt` без ошибок
+- [x] 5.2 Статика: `python -m py_compile tg2ds.py` и `ruff check .` — проверка: обе команды с кодом 0
+- [x] 5.3 Тесты конфигурации — проверка: `python -m pytest -q` проходит
+- [x] 5.4 Тесты ретраев, размера файлов и ошибок с заглушками Telegram и Discord — проверка: `python -m pytest -q` проходит
+- [x] 5.5 Зафиксировать в отчёте, что нельзя проверить без реальных ключей — проверка: в отчёте есть явный список непроверенного
 
 ## 6. Публикация обновления (этап 5)
 
-- [ ] 6.1 Обновить README (установка, настройка, запуск, сборка, релиз) — проверка: команды из README выполняются как написано
-- [ ] 6.2 Разделить зависимости на `requirements.txt` и `requirements-dev.txt` — проверка: runtime-файл не содержит pyinstaller и pytest
+- [x] 6.1 Обновить README (установка, настройка, запуск, сборка, релиз) — проверка: команды из README выполняются как написано
+- [x] 6.2 Разделить зависимости на `requirements.txt` и `requirements-dev.txt` — проверка: runtime-файл не содержит pyinstaller и pytest
 - [ ] 6.3 Записать итоги и архивировать change — проверка: `openspec validate cleanup-and-release` проходит, change в `openspec/changes/archive/`
 - [ ] 6.4 Push ветки и Pull Request с описанием по пунктам — проверка: `gh pr view` показывает открытый PR, CI/тесты зелёные
 - [ ] 6.5 Merge в `main` и тег `v1.0.0` — проверка: `git tag -l` содержит `v1.0.0`, `gh pr view` показывает merged

@@ -1,5 +1,2 @@
-telethon
-aiohttp
-aiofiles
-Pillow
-pyinstaller
+telethon>=1.30
+aiohttp>=3.9
