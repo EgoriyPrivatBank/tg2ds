@@ -8,7 +8,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tg2ds
 
-
 VALID_CONFIG = {
     "telegram": {
         "api_id": 123456,
@@ -47,7 +46,8 @@ def test_missing_config_creates_template(tmp_path):
         tg2ds.BotController(path)
     assert excinfo.value.code == 0
     assert os.path.exists(path)
-    created = json.loads(open(path, encoding="utf-8").read())
+    with open(path, encoding="utf-8") as handle:
+        created = json.loads(handle.read())
     assert "telegram" in created and "discord" in created
 
 
