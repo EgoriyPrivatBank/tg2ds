@@ -1,0 +1,30 @@
+# Локальные секреты и состояние
+config.json
+*.session
+*.session-journal
+progress.json
+progress.json.corrupt.*
+temp_media/
+bot2.log
+*.log
+
+# Сборка
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Редакторы
+.idea/
+.vscode/
+
+# Инструменты
+graphify-out/
+.pytest_cache/
+.ruff_cache/

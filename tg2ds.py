@@ -5,27 +5,51 @@ Requirements: telethon, aiohttp, pillow
 pip install telethon aiohttp pillow
 """
 
-import asyncio
-import os
-import json
-import time
-import traceback
-import threading
-from datetime import datetime
-from telethon import TelegramClient, events
-from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument
-import aiohttp
-import tkinter as tk
-from tkinter import ttk, scrolledtext
-from PIL import Image, ImageTk
-import io
-import sys
 import argparse
+import asyncio
+import json
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+from datetime import datetime
+from tkinter import scrolledtext
+
+import aiohttp
+from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
+from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
+
+__version__ = "1.0.0"
+
+# --------------------
+# Paths
+# --------------------
+# config.json, progress.json, session_name.session and temp_media live next to the
+# application, not next to the current working directory. See design.md, decision 2.
+def app_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+def resource_path(name):
+    # PyInstaller unpacks read-only resources into sys._MEIPASS.
+    base = getattr(sys, '_MEIPASS', None) or app_dir()
+    return os.path.join(base, name)
+
+def app_path(name):
+    return os.path.join(app_dir(), name)
 
 # --------------------
 # Helpers
 # --------------------
 def safe_int(value, default=None):
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except Exception:
@@ -34,6 +58,21 @@ def safe_int(value, default=None):
 def ensure_dir(path):
     if not os.path.exists(path):
         os.makedirs(path, exist_ok=True)
+
+def mask_secret(text, *secrets):
+    """Replace secret substrings (webhook, api_hash) before text reaches a log."""
+    text = str(text)
+    for secret in secrets:
+        if secret and len(str(secret)) > 6:
+            text = text.replace(str(secret), str(secret)[:4] + "****")
+    return text
+
+class ConfigError(Exception):
+    """Configuration problem that the user has to fix."""
+
+    def __init__(self, problems):
+        self.problems = problems
+        super().__init__("; ".join(problems))
 
 # --------------------
 # Default files
@@ -72,6 +111,76 @@ DEFAULT_THEME = {
     "panel_radius": 10
 }
 
+# settings key -> (default, minimum). Missing or out-of-range values fall back to default.
+SETTINGS_SPEC = {
+    "max_file_size_mb": (10, 1),
+    "check_interval_seconds": (60, 1),
+    "download_timeout_seconds": (30, 1),
+    "discord_timeout_seconds": (30, 1),
+    "download_retries": (2, 1),
+    "send_retries": (2, 1),
+    "retry_backoff_seconds": (2, 0),
+}
+
+TRUE_STRINGS = ("1", "true", "yes", "on", "да")
+
+# Never block a download on a single Telegram rate limit for longer than this.
+MAX_FLOOD_WAIT_SECONDS = 3600
+
+def coerce_bool(value, default=True):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in TRUE_STRINGS:
+            return True
+        if text in ("0", "false", "no", "off", "нет"):
+            return False
+    return default
+
+def normalize_settings(raw, warn):
+    """Return settings with ints coerced; invalid values fall back with a warning."""
+    settings = {}
+    for key, (default, minimum) in SETTINGS_SPEC.items():
+        number = safe_int(raw.get(key, default))
+        if number is None or number < minimum:
+            if key in raw:
+                warn(f"settings.{key}={raw[key]!r} is not a valid number >= {minimum}, "
+                     f"using {default}")
+            number = default
+        settings[key] = number
+    settings["mark_failed_as_processed"] = coerce_bool(
+        raw.get("mark_failed_as_processed", True))
+    return settings
+
+def validate_config(cfg):
+    """Return a list of human-readable problems with the required config fields."""
+    problems = []
+    telegram = cfg.get("telegram")
+    discord = cfg.get("discord")
+    if not isinstance(telegram, dict):
+        problems.append("missing section 'telegram'")
+    if not isinstance(discord, dict):
+        problems.append("missing section 'discord'")
+    if isinstance(telegram, dict):
+        api_id = safe_int(telegram.get("api_id"))
+        if api_id is None or api_id <= 0:
+            problems.append("telegram.api_id must be a positive integer "
+                            f"(number, no quotes), got {telegram.get('api_id')!r}")
+        api_hash = telegram.get("api_hash")
+        if not isinstance(api_hash, str) or len(api_hash.strip()) < 8:
+            problems.append("telegram.api_hash must be a non-empty string from my.telegram.org")
+        channel = telegram.get("channel_url")
+        if not isinstance(channel, str) or not channel.strip():
+            problems.append("telegram.channel_url must be a channel username or link")
+    if isinstance(discord, dict):
+        webhook = discord.get("webhook_url")
+        if not isinstance(webhook, str) or not webhook.strip().startswith("https://"):
+            problems.append("discord.webhook_url must be a full https:// webhook URL")
+    return problems
+
 # --------------------
 # Statistics
 # --------------------
@@ -96,28 +205,34 @@ class Statistics:
 # GUI (Moonlight)
 # --------------------
 class MoonlightGUI:
-    def __init__(self, root, bot, theme_path='moonlight_theme.json'):
+    def __init__(self, root, bot, theme_path=None):
         self.root = root
         self.bot = bot
         self.root.title("TG → Discord Media Forwarder — Moonlight")
-        self.theme_path = theme_path
+        self.theme_path = theme_path or resource_path('moonlight_theme.json')
         self.colors = DEFAULT_THEME.copy()
+        self._queue = queue.Queue()
         self.load_theme()
         self.build_ui()
+        self._pump()
 
     def load_theme(self):
-        # create default theme file if missing
-        try:
-            if not os.path.exists(self.theme_path):
-                with open(self.theme_path, 'w', encoding='utf-8') as f:
+        path = self.theme_path
+        if not os.path.exists(path):
+            # frozen build: bundled theme is read-only in _MEIPASS, keep user copy beside the app
+            path = app_path('moonlight_theme.json')
+            self.theme_path = path
+            if not os.path.exists(path):
+                with open(path, 'w', encoding='utf-8') as f:
                     json.dump(self.colors, f, indent=2, ensure_ascii=False)
-            else:
-                with open(self.theme_path, 'r', encoding='utf-8') as f:
-                    loaded = json.load(f)
-                # overlay: accept missing keys
-                for k, v in DEFAULT_THEME.items():
-                    if k in loaded:
-                        self.colors[k] = loaded[k]
+                return
+        try:
+            with open(path, encoding='utf-8-sig') as f:
+                loaded = json.load(f)
+            # overlay: accept missing keys
+            for key in DEFAULT_THEME:
+                if key in loaded:
+                    self.colors[key] = loaded[key]
         except Exception as e:
             print("Failed to load theme, using defaults:", e)
 
@@ -201,114 +316,151 @@ class MoonlightGUI:
             lbl.pack(side=tk.RIGHT)
             self.stat_labels[key] = lbl
 
-    # UI methods used by bot
+    # UI methods used by bot: they only enqueue. Tk widgets are touched in _pump,
+    # which runs in the main thread, because tkinter is not thread-safe.
     def update_status(self, status, color_key='text_dim'):
-        col = self.colors.get(color_key, self.colors['text_dim'])
-        try:
-            self.status_label.config(text=status, fg=col)
-        except Exception:
-            pass
+        self._queue.put(('status', (status, color_key), {}))
 
     def update_current_media(self, text):
-        try:
-            self.current_media_label.config(text=text)
-        except Exception:
-            pass
+        self._queue.put(('current_media', (text,), {}))
 
     def update_stats(self, stats_dict):
-        for key, value in stats_dict.items():
-            if key in self.stat_labels:
-                try:
-                    self.stat_labels[key].config(text=str(value))
-                except Exception:
-                    pass
+        self._queue.put(('stats', (dict(stats_dict),), {}))
 
     def log(self, message, level='info'):
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        try:
-            self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
-            self.log_text.see(tk.END)
-        except Exception:
-            # fallback to console
-            print(f"[{timestamp}] {message}")
+        self._queue.put(('log', (message, level), {}))
 
     def enable_controls(self, start=True, stop=True, restart=True):
+        self._queue.put(('controls', (start, stop, restart), {}))
+
+    def _pump(self):
+        """Apply queued updates in the Tk main thread."""
+        while True:
+            try:
+                kind, args, kwargs = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            handler = getattr(self, "_apply_" + kind, None)
+            if handler is None:
+                continue
+            try:
+                handler(*args, **kwargs)
+            except Exception as e:
+                print(f"[GUI] {kind} failed: {e}")
         try:
-            self.btn_start.config(state=tk.NORMAL if start else tk.DISABLED)
-            self.btn_stop.config(state=tk.NORMAL if stop else tk.DISABLED)
-            self.btn_restart.config(state=tk.NORMAL if restart else tk.DISABLED)
-        except Exception:
+            self.root.after(100, self._pump)
+        except tk.TclError:
             pass
+
+    def _apply_status(self, status, color_key='text_dim'):
+        col = self.colors.get(color_key, self.colors['text_dim'])
+        self.status_label.config(text=status, fg=col)
+
+    def _apply_current_media(self, text):
+        self.current_media_label.config(text=text)
+
+    def _apply_stats(self, stats_dict):
+        for key, value in stats_dict.items():
+            if key in self.stat_labels:
+                self.stat_labels[key].config(text=str(value))
+
+    def _apply_log(self, message, level='info'):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self.log_text.see(tk.END)
+
+    def _apply_controls(self, start=True, stop=True, restart=True):
+        self.btn_start.config(state=tk.NORMAL if start else tk.DISABLED)
+        self.btn_stop.config(state=tk.NORMAL if stop else tk.DISABLED)
+        self.btn_restart.config(state=tk.NORMAL if restart else tk.DISABLED)
 
 # --------------------
 # Bot Controller
 # --------------------
 class BotController:
-    def __init__(self, config_path='config.json'):
-        self.config_path = config_path
-        self.progress_file = 'progress.json'
-        self.temp_folder = 'temp_media'
+    def __init__(self, config_path=None):
+        self.gui = None
+        self.running = False
+        self.loop = None
+        self.thread = None
+        self.stats = Statistics()
+        self.processed_messages = set()
+
+        self.config_path = config_path or app_path('config.json')
+        self.progress_file = app_path('progress.json')
+        self.temp_folder = app_path('temp_media')
+        self.session_path = app_path('session_name')
         ensure_dir(self.temp_folder)
         self.config = {}
         self.load_config()
+        self.clean_temp_folder()
         self.processed_messages = self.load_progress()
-        self.stats = Statistics()
 
         # Telethon client
         api_id = safe_int(self.config['telegram'].get('api_id'))
         api_hash = self.config['telegram'].get('api_hash')
-        if api_id is None or not api_hash:
-            print("Config error: set telegram.api_id (int) and telegram.api_hash in config.json")
-            raise SystemExit(1)
-
-        self.client = TelegramClient('session_name', api_id, api_hash)
-
-        self.running = False
-        self.loop = None
-        self.thread = None
-        self.gui = None
+        self.client = TelegramClient(self.session_path, api_id, api_hash)
 
     def set_gui(self, gui):
         self.gui = gui
 
     def load_config(self):
+        """Load config.json: create a template when missing, raise ConfigError when invalid."""
         if not os.path.exists(self.config_path):
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
-            print(f"Создан пример {self.config_path}. Заполни его и перезапусти.")
+            example = resource_path('config.example.json')
+            source = example if os.path.exists(example) else DEFAULT_CONFIG
+            if example == source:
+                shutil.copyfile(example, self.config_path)
+            else:
+                with open(self.config_path, 'w', encoding='utf-8') as f:
+                    json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
+            print(f"Создан шаблон {self.config_path}. Заполни api_id, api_hash, "
+                  f"channel_url и webhook_url, затем запусти снова.")
             raise SystemExit(0)
 
         try:
-            with open(self.config_path, 'r', encoding='utf-8') as f:
+            with open(self.config_path, encoding='utf-8-sig') as f:
                 cfg = json.load(f)
-            # basic validation / defaults
-            if 'telegram' not in cfg or 'discord' not in cfg:
-                raise ValueError("config.json must contain 'telegram' and 'discord' sections")
-            # coerce api_id if string
-            api_id = safe_int(cfg['telegram'].get('api_id'))
-            if api_id is None:
-                # maybe user left string: try to strip quotes
-                try:
-                    api_id = int(str(cfg['telegram'].get('api_id')).strip())
-                except Exception:
-                    api_id = None
-            cfg['telegram']['api_id'] = api_id
-            # ensure settings
-            cfg['settings'] = cfg.get('settings', {})
-            for k, v in DEFAULT_CONFIG['settings'].items():
-                if k not in cfg['settings']:
-                    cfg['settings'][k] = v
-            self.config = cfg
-        except Exception as e:
-            print("Failed to load config.json:", e)
-            traceback.print_exc()
-            raise SystemExit(1)
+        except (OSError, ValueError) as e:
+            raise ConfigError([f"не удалось прочитать {self.config_path}: {e}"]) from e
+
+        if not isinstance(cfg, dict):
+            raise ConfigError([f"{self.config_path}: ожидался JSON-объект верхнего уровня"])
+
+        problems = validate_config(cfg)
+        if problems:
+            raise ConfigError(problems)
+
+        cfg['telegram'] = dict(cfg['telegram'])
+        cfg['telegram']['api_id'] = safe_int(cfg['telegram'].get('api_id'))
+        cfg['settings'] = normalize_settings(cfg.get('settings') or {},
+                                            lambda m: print(f"[WARNING] {m}"))
+        self.config = cfg
 
     # robust progress load/save
+    def clean_temp_folder(self):
+        """Drop leftovers from a previous run (crashed download, killed process)."""
+        removed = 0
+        try:
+            names = [n for n in os.listdir(self.temp_folder)
+                     if os.path.isfile(os.path.join(self.temp_folder, n))]
+        except OSError as e:
+            self._log_local(f"Failed to inspect temp_media: {e}", 'warning')
+            return 0
+        for name in names:
+            try:
+                os.remove(os.path.join(self.temp_folder, name))
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            self._log_local(f"Removed {removed} leftover temp file(s)", 'warning')
+        return removed
+
     def load_progress(self):
         if os.path.exists(self.progress_file):
             try:
-                with open(self.progress_file, 'r', encoding='utf-8') as f:
+                with open(self.progress_file, encoding='utf-8-sig') as f:
                     data = json.load(f)
                 if isinstance(data, list):
                     return set(data)
@@ -355,77 +507,158 @@ class BotController:
         else:
             print(f"[{level.upper()}] {msg}")
 
-    # download with retries and timeout
+    def _notify_stats(self):
+        if self.gui:
+            self.gui.update_stats(self.stats.to_dict())
+
+    def _safe_error(self, error):
+        telegram = self.config.get('telegram') or {}
+        discord = self.config.get('discord') or {}
+        return mask_secret(error, telegram.get('api_hash'), discord.get('webhook_url'))
+
+    def _mark_processed(self, message_id):
+        self.processed_messages.add(message_id)
+        self.save_progress()
+
+    def _temp_snapshot(self):
+        try:
+            return set(os.listdir(self.temp_folder))
+        except OSError:
+            return set()
+
+    def _remove_new_temp_files(self, before):
+        """Delete files this attempt created (partial downloads left by a timeout)."""
+        for name in self._temp_snapshot() - before:
+            try:
+                os.remove(os.path.join(self.temp_folder, name))
+            except OSError:
+                pass
+
+    @staticmethod
+    def _message_media_size(message):
+        try:
+            if getattr(message.media, 'document', None) is not None:
+                return getattr(message.media.document, 'size', None)
+            if getattr(message.media, 'photo', None) is not None:
+                return max((getattr(s, 'size', 0) for s in message.media.photo.sizes),
+                           default=0)
+        except Exception:
+            pass
+        return None
+
+    # download with retries, timeout and FloodWait handling
     async def download_media(self, message):
         settings = self.config['settings']
         max_size = settings['max_file_size_mb'] * 1024 * 1024
-        # determine size
-        try:
-            if hasattr(message.media, 'document') and message.media.document is not None:
-                file_size = getattr(message.media.document, 'size', None)
-            elif hasattr(message.media, 'photo') and message.media.photo is not None:
-                file_size = max((getattr(s, 'size', 0) for s in message.media.photo.sizes), default=0)
-            else:
-                file_size = None
-        except Exception:
-            file_size = None
+        file_size = self._message_media_size(message)
 
-        if file_size is not None and max_size is not None and file_size > max_size:
+        if file_size is not None and file_size > max_size:
             self.stats.total_skipped_size += 1
             self._log_local(f"Skipping large file ({file_size/1024/1024:.2f} MB)", 'warning')
-            if self.gui:
-                self.gui.update_stats(self.stats.to_dict())
-            return None
+            self._notify_stats()
+            # status 'size' keeps the message out of progress.json: raising the limit must retry it
+            return None, 'size'
 
-        tries = settings.get('download_retries', 2)
-        to = settings.get('download_timeout_seconds', 30)
-        for attempt in range(1, tries + 1):
+        tries = settings['download_retries']
+        timeout = settings['download_timeout_seconds']
+        backoff = settings['retry_backoff_seconds']
+        attempt = 0
+        waited = 0
+        last_error = None
+
+        while attempt < tries:
+            attempt += 1
+            before = self._temp_snapshot()
             try:
-                coro = message.download_media(self.temp_folder)
-                file_path = await asyncio.wait_for(coro, timeout=to)
+                file_path = await asyncio.wait_for(
+                    message.download_media(self.temp_folder), timeout=timeout)
                 if file_path and os.path.exists(file_path):
-                    return file_path
-                else:
-                    raise RuntimeError("download returned no file")
+                    return file_path, 'ok'
+                raise RuntimeError("download returned no file")
+            except FloodWaitError as e:
+                # Telegram rate limit: wait it out, it is not a failed attempt
+                wait = max(1, int(getattr(e, 'seconds', 1) or 1))
+                if waited + wait > MAX_FLOOD_WAIT_SECONDS:
+                    last_error = e
+                    self._log_local(f"FloodWait {wait}s is too long, giving up on this message",
+                                    'error')
+                    break
+                waited += wait
+                attempt -= 1
+                self._log_local(f"Telegram FloodWait: waiting {wait}s", 'warning')
+                await asyncio.sleep(wait + 1)
+                continue
             except asyncio.TimeoutError:
-                self.stats.total_skipped_error += 1
+                self._remove_new_temp_files(before)
+                last_error = f"timeout after {timeout}s"
                 self._log_local(f"Timeout downloading (attempt {attempt}/{tries})", 'error')
             except Exception as e:
-                self.stats.total_skipped_error += 1
-                self._log_local(f"Error downloading (attempt {attempt}/{tries}): {e}", 'error')
-            # backoff
-            await asyncio.sleep(settings.get('retry_backoff_seconds', 2) * attempt)
+                self._remove_new_temp_files(before)
+                last_error = e
+                self._log_local(f"Error downloading (attempt {attempt}/{tries}): "
+                                f"{self._safe_error(e)}", 'error')
+            if attempt < tries:
+                await asyncio.sleep(backoff * attempt)
 
-        return None
+        if last_error is not None:
+            self._log_local(f"Download failed, giving up: {self._safe_error(last_error)}",
+                            'error')
+        return None, 'error'
+
+    @staticmethod
+    def _read_file(path):
+        with open(path, 'rb') as f:
+            return f.read()
+
+    @staticmethod
+    def _retry_after(response, body):
+        seconds = safe_int(response.headers.get('Retry-After'))
+        if seconds is None:
+            try:
+                seconds = safe_int(json.loads(body).get('retry_after'))
+            except Exception:
+                seconds = None
+        return seconds if seconds and seconds > 0 else 5
 
     async def send_to_discord(self, file_path):
         settings = self.config['settings']
         webhook = self.config['discord'].get('webhook_url')
-        if not webhook:
-            self._log_local("Discord webhook_url not configured", 'error')
-            return False
+        if not webhook or not str(webhook).strip():
+            self._log_local("Discord webhook_url is not configured", 'error')
+            return 'config'
 
-        tries = settings.get('send_retries', 2)
-        timeout = aiohttp.ClientTimeout(total=settings.get('discord_timeout_seconds', 30))
+        tries = settings['send_retries']
+        timeout = aiohttp.ClientTimeout(total=settings['discord_timeout_seconds'])
+        backoff = settings['retry_backoff_seconds']
+        # max_file_size_mb caps the file, so reading it here is bounded and keeps the loop free
+        data = await asyncio.to_thread(self._read_file, file_path)
+        filename = os.path.basename(file_path)
+
         for attempt in range(1, tries + 1):
+            pause = None
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    with open(file_path, 'rb') as f:
-                        form = aiohttp.FormData()
-                        form.add_field('file', f, filename=os.path.basename(file_path))
-                        async with session.post(webhook, data=form) as resp:
-                            text = await resp.text()
-                            if resp.status in (200, 204):
-                                return True
-                            else:
-                                self._log_local(f"Discord returned {resp.status}: {text[:300]}", 'error')
+                form = aiohttp.FormData()
+                form.add_field('file', data, filename=filename)
+                async with aiohttp.ClientSession(timeout=timeout) as session, \
+                        session.post(webhook, data=form) as resp:
+                    body = await resp.text()
+                    if resp.status in (200, 204):
+                        return 'ok'
+                    if resp.status == 429:
+                        pause = self._retry_after(resp, body)
+                        self._log_local(f"Discord rate limit: waiting {pause}s", 'warning')
+                    else:
+                        self._log_local(f"Discord returned {resp.status}: {body[:300]}",
+                                        'error')
             except asyncio.TimeoutError:
                 self._log_local(f"Timeout sending to Discord (attempt {attempt}/{tries})", 'error')
             except Exception as e:
-                self._log_local(f"Error sending to Discord (attempt {attempt}/{tries}): {e}", 'error')
-            await asyncio.sleep(settings.get('retry_backoff_seconds', 2) * attempt)
+                self._log_local(f"Error sending to Discord (attempt {attempt}/{tries}): "
+                                f"{self._safe_error(e)}", 'error')
+            if attempt < tries:
+                await asyncio.sleep(pause or backoff * attempt)
 
-        return False
+        return 'error'
 
     def delete_temp_file(self, file_path):
         try:
@@ -440,8 +673,7 @@ class BotController:
         message_id = f"{getattr(message, 'chat_id', 'unknown')}_{getattr(message, 'id', 'unknown')}"
         if message_id in self.processed_messages:
             self.stats.total_skipped_duplicate += 1
-            if self.gui:
-                self.gui.update_stats(self.stats.to_dict())
+            self._notify_stats()
             return
 
         if not getattr(message, 'media', None):
@@ -454,100 +686,117 @@ class BotController:
         # filter mime types for documents
         if isinstance(message.media, MessageMediaDocument) and getattr(message.media.document, 'mime_type', ''):
             mt = message.media.document.mime_type
-            if not (mt.startswith('image/') or mt.startswith('video/') or mt.startswith('application/octet-stream')):
+            if not mt.startswith(('image/', 'video/', 'application/octet-stream')):
                 return
 
         # stats
         self.stats.total_suitable += 1
+        info = f"ID:{getattr(message, 'id', '?')}"
+        try:
+            if hasattr(message.media, 'document') and message.media.document:
+                size_mb = message.media.document.size / 1024 / 1024
+                info += f" | {size_mb:.2f}MB"
+        except Exception:
+            pass
         if self.gui:
-            info = f"ID:{getattr(message, 'id', '?')}"
-            try:
-                if hasattr(message.media, 'document') and message.media.document:
-                    size_mb = message.media.document.size / 1024 / 1024
-                    info += f" | {size_mb:.2f}MB"
-            except Exception:
-                pass
             self.gui.update_current_media(info)
-            self.gui.log(f"📥 Processing: {info}", 'info')
-            self.gui.update_stats(self.stats.to_dict())
+        self._log_local(f"📥 Processing: {info}", 'info')
+        self._notify_stats()
 
-        file_path = await self.download_media(message)
+        file_path, status = await self.download_media(message)
+        if status == 'size':
+            # not a failure: the message stays out of progress and is retried after a limit raise
+            return
         if not file_path:
-            if self.config['settings'].get('mark_failed_as_processed', True):
-                self.processed_messages.add(message_id)
-                self.save_progress()
-                self._log_local(f"Skipped message {message_id} (download failed)", 'warning')
-                if self.gui:
-                    self.gui.log(f"⏭️ Skipped (download): {message_id}", 'warning')
+            self.stats.total_skipped_error += 1
+            self._notify_stats()
+            if self.config['settings']['mark_failed_as_processed']:
+                self._mark_processed(message_id)
+            self._log_local(f"⏭️ Skipped (download failed): {message_id}", 'warning')
             return
 
-        sent = await self.send_to_discord(file_path)
-        if sent:
+        result = await self.send_to_discord(file_path)
+        self.delete_temp_file(file_path)
+
+        if result == 'ok':
             self.stats.total_sent += 1
-            self.delete_temp_file(file_path)
-            self.processed_messages.add(message_id)
-            self.save_progress()
-            self._log_local(f"Sent {os.path.basename(file_path)}", 'info')
-            if self.gui:
-                self.gui.log(f"✅ Sent: {os.path.basename(file_path)}", 'success')
-                self.gui.update_stats(self.stats.to_dict())
-        else:
-            self.stats.total_skipped_error += 1
-            self._log_local(f"Failed to send {file_path}", 'error')
-            self.delete_temp_file(file_path)
-            if self.config['settings'].get('mark_failed_as_processed', True):
-                self.processed_messages.add(message_id)
-                self.save_progress()
-                if self.gui:
-                    self.gui.log(f"⏭️ Skipped (send failed): {message_id}", 'warning')
+            self._mark_processed(message_id)
+            self._notify_stats()
+            self._log_local(f"✅ Sent: {os.path.basename(file_path)}", 'success')
+            return
+
+        if result == 'config':
+            # nothing can be delivered until the config is fixed, so keep the message retryable
+            self._log_local("❌ Отправка невозможна: проверь discord.webhook_url в config.json",
+                            'error')
+            return
+
+        self.stats.total_skipped_error += 1
+        self._notify_stats()
+        self._log_local(f"❌ Failed to send: {os.path.basename(file_path)}", 'error')
+        if self.config['settings']['mark_failed_as_processed']:
+            self._mark_processed(message_id)
+            self._log_local(f"⏭️ Skipped (send failed): {message_id}", 'warning')
+
+    async def scan_history(self, channel):
+        """Walk channel history; on FloodWait wait and resume (already processed IDs are skipped)."""
+        count = 0
+        while self.running:
+            try:
+                async for message in self.client.iter_messages(channel, limit=None, reverse=True):
+                    if not self.running:
+                        break
+                    await self.process_message(message)
+                    count += 1
+                    if count % 10 == 0:
+                        self._log_local(f"📊 Обработано: {count}", 'info')
+                return count
+            except FloodWaitError as e:
+                wait = max(1, int(getattr(e, 'seconds', 1) or 1))
+                self._log_local(f"Telegram FloodWait: ждём {wait} с и продолжаем сканирование",
+                                'warning')
+                await asyncio.sleep(wait + 1)
+        return count
 
     async def run_bot(self):
         try:
             await self.client.start()
-            self._log_local("Connected to Telegram", 'success')
-            if self.gui:
-                self.gui.log("✅ Подключено к Telegram", 'success')
+            self._log_local("✅ Подключено к Telegram", 'success')
+
             channel_url = self.config['telegram'].get('channel_url')
             channel = await self.client.get_entity(channel_url)
-            self._log_local(f"Channel: {getattr(channel, 'title', channel_url)}", 'info')
-            if self.gui:
-                self.gui.log(f"✅ Канал найден: {getattr(channel, 'title', channel_url)}", 'success')
+            title = getattr(channel, 'title', channel_url)
+            self._log_local(f"✅ Канал найден: {title}", 'success')
 
-            # process history
-            if self.gui:
-                self.gui.log("🔍 Scanning history...", 'info')
-            count = 0
-            async for message in self.client.iter_messages(channel, limit=None, reverse=True):
-                if not self.running:
-                    break
-                await self.process_message(message)
-                count += 1
-                if count % 10 == 0 and self.gui:
-                    self.gui.log(f"📊 Processed: {count}", 'info')
-            if self.gui:
-                self.gui.log(f"✅ History scanned: {count} messages", 'success')
-
-            # new message handler
+            # Subscribe before scanning: posts published during a long scan must not be lost.
             @self.client.on(events.NewMessage(chats=channel))
             async def handler(event):
                 if self.running:
-                    if self.gui:
-                        self.gui.log("📨 Новое сообщение!", 'info')
                     await self.process_message(event.message)
 
-            if self.gui:
-                self.gui.log("👀 Watching for new messages...", 'info')
+            self._log_local("🔍 Сканирование истории...", 'info')
+            count = await self.scan_history(channel)
+            self._log_local(f"✅ История обработана: {count} сообщений", 'success')
 
+            self._log_local("👀 Ожидание новых сообщений...", 'info')
+            interval = self.config['settings']['check_interval_seconds']
+            waited = 0
             while self.running:
-                await asyncio.sleep(self.config['settings'].get('check_interval_seconds', 60))
+                await asyncio.sleep(1)
+                waited += 1
+                if waited >= interval:
+                    self._log_local(f"👀 Слежу за каналом ({waited} с)", 'info')
+                    waited = 0
 
         except Exception as e:
-            self._log_local(f"Critical error: {e}", 'error')
+            self._log_local(f"❌ Критическая ошибка: {self._safe_error(e)}", 'error')
             if self.gui:
-                self.gui.log(f"❌ Критическая ошибка: {e}", 'error')
                 self.gui.update_status("❌ Ошибка", 'error')
                 self.gui.enable_controls(start=True, stop=False, restart=True)
-            traceback.print_exc()
+            print(mask_secret(traceback.format_exc(),
+                              (self.config.get('telegram') or {}).get('api_hash'),
+                              (self.config.get('discord') or {}).get('webhook_url')),
+                  file=sys.stderr)
         finally:
             try:
                 await self.client.disconnect()
@@ -555,49 +804,78 @@ class BotController:
                 pass
 
     def start_bot(self):
-        if self.running:
-            return
+        if self.thread and self.thread.is_alive():
+            self._log_local("Бот уже работает, повторный запуск не требуется", 'warning')
+            return False
         self.running = True
         if self.gui:
             self.gui.update_status("🟢 Работает", 'success')
             self.gui.enable_controls(start=False, stop=True, restart=False)
-            self.gui.log("🚀 Запуск бота...", 'info')
+        self._log_local("🚀 Запуск бота...", 'info')
 
         def run_loop():
-            self.loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.loop)
-            self.loop.run_until_complete(self.run_bot())
+            loop = asyncio.new_event_loop()
+            self.loop = loop
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(self.run_bot())
+            finally:
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                loop.close()
+                self.loop = None
 
         self.thread = threading.Thread(target=run_loop, daemon=True)
         self.thread.start()
+        return True
 
-    def stop_bot(self):
-        if not self.running:
+    def stop_bot(self, wait=False, timeout=None):
+        if not self.running and not (self.thread and self.thread.is_alive()):
             return
         self.running = False
         if self.gui:
             self.gui.update_status("⚫ Остановлен", 'text_dim')
             self.gui.enable_controls(start=True, stop=False, restart=True)
-            self.gui.log("⏸ Бот остановлен", 'warning')
             self.gui.update_current_media("—")
+        self._log_local("⏸ Бот остановлен", 'warning')
+        if wait and self.thread and self.thread.is_alive():
+            if timeout is None:
+                timeout = self.config['settings']['check_interval_seconds'] + 5
+            self.thread.join(timeout=timeout)
 
     def restart_bot(self):
-        if self.gui:
-            self.gui.log("🔄 Перезапуск...", 'info')
-        self.stop_bot()
-        if self.thread:
-            self.thread.join(timeout=2)
-        self.start_bot()
+        self._log_local("🔄 Перезапуск...", 'info')
+        self.stop_bot(wait=True, timeout=15)
+        if self.thread and self.thread.is_alive():
+            # never start a second loop on top of a live one
+            self._log_local("❌ Предыдущий цикл не завершился, перезапуск отменён", 'error')
+            if self.gui:
+                self.gui.update_status("❌ Ошибка остановки", 'error')
+                self.gui.enable_controls(start=True, stop=False, restart=True)
+            return False
+        return self.start_bot()
 
 # --------------------
 # main
 # --------------------
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-nogui", action="store_true")
+    parser = argparse.ArgumentParser(description="Telegram -> Discord media forwarder")
+    parser.add_argument("-nogui", action="store_true", help="run without the GUI window")
+    parser.add_argument("--config", default=None, help="path to config.json")
+    parser.add_argument("--version", action="version", version=f"tg2ds {__version__}")
     args = parser.parse_args()
 
-    bot = BotController()
+    try:
+        bot = BotController(args.config)
+    except ConfigError as e:
+        print(f"Ошибка конфигурации ({args.config or app_path('config.json')}):",
+              file=sys.stderr)
+        for problem in e.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        print("Исправь файл и запусти снова.", file=sys.stderr)
+        return 2
 
     if args.nogui:
         class DummyGUI:
@@ -616,12 +894,13 @@ def main():
         except KeyboardInterrupt:
             bot.stop_bot()
             print("\nStopped by user")
-        return
+        return 0
 
     root = tk.Tk()
     gui = MoonlightGUI(root, bot)
     bot.set_gui(gui)
     root.mainloop()
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
