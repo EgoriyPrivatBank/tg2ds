@@ -34,12 +34,12 @@ python -m venv .venv
 ```json
 {
   "telegram": {
-    "api_id": 1234567,
-    "api_hash": "0123456789abcdef0123456789abcdef",
-    "channel_url": "https://t.me/your_channel"
+    "api_id": 0,
+    "api_hash": "ВАШ_API_HASH_ИЗ_MY_TELEGRAM_ORG",
+    "channel_url": "ВСТАВЬТЕ_СВОЙ_КАНАЛ_ИЛИ_ПРИГЛАСИТЕЛЬНУЮ_ССЫЛКУ"
   },
   "discord": {
-    "webhook_url": "https://discord.com/api/webhooks/123456/token"
+    "webhook_url": "ВСТАВЬТЕ_СВОЙ_WEBHOOK_URL"
   },
   "settings": {
     "max_file_size_mb": 10,
@@ -53,6 +53,10 @@ python -m venv .venv
   }
 }
 ```
+
+Значения `0`, `ВАШ_…` и `ВСТАВЬТЕ_…` — заглушки: замените их своими
+(`api_id` — число из my.telegram.org, остальное — ваши строки). Пример заполненного
+файла намеренно не содержит ни реального канала, ни реального вебхука.
 
 | Поле | Тип | По умолчанию | Смысл |
 |---|---|---|---|

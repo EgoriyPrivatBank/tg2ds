@@ -1,11 +1,11 @@
 {
   "telegram": {
     "api_id": 0,
-    "api_hash": "ВАШ_API_HASH",
-    "channel_url": "https://t.me/имя_канала_или_ссылка"
+    "api_hash": "ВАШ_API_HASH_ИЗ_MY_TELEGRAM_ORG",
+    "channel_url": "ВСТАВЬТЕ_СВОЙ_КАНАЛ_ИЛИ_ПРИГЛАСИТЕЛЬНУЮ_ССЫЛКУ"
   },
   "discord": {
-    "webhook_url": "https://discord.com/api/webhooks/ВАШ_ID/ВАШ_ТОКЕН"
+    "webhook_url": "ВСТАВЬТЕ_СВОЙ_WEBHOOK_URL"
   },
   "settings": {
     "max_file_size_mb": 10,
