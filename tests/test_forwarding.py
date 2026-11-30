@@ -1,7 +1,5 @@
-"""Tests for the forwarding loop: retries, FloodWait, size filter, 429, GUI queue.
+"""Forwarding core: retries, FloodWait, size filter, 429, progress, masking."""
 
-Covers analysis items H1, H4, M2, M3, M4, M7, M8, M12, M13 without any network.
-"""
 import asyncio
 import json
 import os
@@ -10,9 +8,12 @@ import sys
 from telethon.errors import FloodWaitError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import tg2ds
+from core import bot as botmod
+from core import config as cfgmod
+from core.events import EventBus, LogLine, StatsUpdated
+from core.logbus import LogBus
 
-VALID_CONFIG = {
+VALID = {
     "telegram": {
         "api_id": 123456,
         "api_hash": "0123456789abcdef0123456789abcdef",
@@ -61,44 +62,26 @@ class FakeMessage:
         if self._download is not None:
             return self._download(self.download_calls, folder)
         path = os.path.join(folder, f"file_{self.id}.jpg")
-        with open(path, "wb") as f:
-            f.write(b"data")
+        with open(path, "wb") as handle:
+            handle.write(b"data")
         return path
 
 
-class FakeGUI:
-    def __init__(self):
-        self.logs = []
-        self.stats = []
-        self.statuses = []
-
-    def log(self, message, level="info"):
-        self.logs.append((level, message))
-
-    def update_stats(self, stats):
-        self.stats.append(dict(stats))
-
-    def update_status(self, status, color_key="text_dim"):
-        self.statuses.append(status)
-
-    def update_current_media(self, text):
-        pass
-
-    def enable_controls(self, *a, **k):
-        pass
+class NoPrompter:
+    async def ask(self, kind, prompt):
+        raise AssertionError("login must not happen in these tests")
 
 
 def make_controller(tmp_path, monkeypatch, **settings):
-    monkeypatch.setattr(tg2ds, "app_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(tg2ds, "MessageMediaPhoto", FakePhoto)
-    monkeypatch.setattr(tg2ds, "MessageMediaDocument", FakeDocument)
-    config = json.loads(json.dumps(VALID_CONFIG))
-    config["settings"].update(settings)
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps(config), encoding="utf-8")
-    controller = tg2ds.BotController(str(path))
-    controller.set_gui(FakeGUI())
-    return controller
+    monkeypatch.setattr("core.paths.app_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(botmod, "MessageMediaPhoto", FakePhoto)
+    monkeypatch.setattr(botmod, "MessageMediaDocument", FakeDocument)
+    data = json.loads(json.dumps(VALID))
+    data["settings"].update(settings)
+    bus = EventBus()
+    log = LogBus(bus)
+    controller = botmod.BotController(cfgmod.normalize(data), bus, log, NoPrompter())
+    return controller, bus, log
 
 
 def no_sleep(monkeypatch):
@@ -107,33 +90,36 @@ def no_sleep(monkeypatch):
     async def fake_sleep(seconds):
         calls.append(seconds)
 
-    monkeypatch.setattr(tg2ds.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(botmod.asyncio, "sleep", fake_sleep)
     return calls
 
 
+def drain(bus, kind):
+    return [e for e in bus.drain() if isinstance(e, kind)]
+
+
 def test_oversized_file_is_skipped_and_not_marked_processed(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch, max_file_size_mb=10)
-    media = FakeDocument(FakeDocData(size=20 * 1024 * 1024))
-    message = FakeMessage(media=media)
+    controller, bus, log = make_controller(tmp_path, monkeypatch, max_file_size_mb=10)
+    message = FakeMessage(media=FakeDocument(FakeDocData(size=20 * 1024 * 1024)))
 
     asyncio.run(controller.process_message(message))
 
     assert message.download_calls == 0
     assert controller.stats.total_skipped_size == 1
-    assert controller.stats.total_skipped_error == 0
     assert controller.processed_messages == set()
     assert not os.path.exists(controller.progress_file)
+    assert any("лимита" in text for _, text in log.history())
+    assert drain(bus, StatsUpdated)
 
 
 def test_error_is_counted_once_per_message(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch, download_retries=2)
+    controller, bus, log = make_controller(tmp_path, monkeypatch, download_retries=2)
     no_sleep(monkeypatch)
 
     def fail(call, folder):
         raise RuntimeError("network down")
 
     message = FakeMessage(media=FakeDocument(FakeDocData(size=1024)), download=fail)
-
     asyncio.run(controller.process_message(message))
 
     assert message.download_calls == 2
@@ -141,35 +127,32 @@ def test_error_is_counted_once_per_message(tmp_path, monkeypatch):
 
 
 def test_no_backoff_after_last_attempt(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch, download_retries=3)
+    controller, _, _ = make_controller(tmp_path, monkeypatch, download_retries=3)
     sleeps = no_sleep(monkeypatch)
 
     def fail(call, folder):
         raise RuntimeError("boom")
 
     message = FakeMessage(media=FakeDocument(FakeDocData(size=1024)), download=fail)
-    result = asyncio.run(controller.download_media(message))
-
-    assert result == (None, "error")
+    assert asyncio.run(controller.download_media(message)) == (None, "error")
     assert message.download_calls == 3
     assert sleeps == [1, 2]
 
 
 def test_floodwait_is_waited_not_counted_as_attempt(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch, download_retries=2)
+    controller, _, _ = make_controller(tmp_path, monkeypatch, download_retries=2)
     sleeps = no_sleep(monkeypatch)
 
     def flaky(call, folder):
         if call == 1:
             raise FloodWaitError(request=None, capture=5)
         path = os.path.join(folder, "ok.jpg")
-        with open(path, "wb") as f:
-            f.write(b"data")
+        with open(path, "wb") as handle:
+            handle.write(b"data")
         return path
 
     message = FakeMessage(media=FakeDocument(FakeDocData(size=1024)), download=flaky)
     path, status = asyncio.run(controller.download_media(message))
-
     assert status == "ok"
     assert path.endswith("ok.jpg")
     assert sleeps == [6]
@@ -177,24 +160,21 @@ def test_floodwait_is_waited_not_counted_as_attempt(tmp_path, monkeypatch):
 
 
 def test_floodwait_too_long_gives_up(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
     no_sleep(monkeypatch)
 
     def flood(call, folder):
-        raise FloodWaitError(request=None, capture=tg2ds.MAX_FLOOD_WAIT_SECONDS + 10)
+        raise FloodWaitError(request=None, capture=botmod.MAX_FLOOD_WAIT_SECONDS + 10)
 
     message = FakeMessage(media=FakeDocument(FakeDocData(size=1024)), download=flood)
-    result = asyncio.run(controller.download_media(message))
-
-    assert result == (None, "error")
+    assert asyncio.run(controller.download_media(message)) == (None, "error")
     assert message.download_calls == 1
 
 
 def test_scan_history_resumes_after_floodwait(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
     no_sleep(monkeypatch)
     controller.running = True
-
     delays = {"n": 0}
 
     class FakeClient:
@@ -208,9 +188,7 @@ def test_scan_history_resumes_after_floodwait(tmp_path, monkeypatch):
             return generator()
 
     controller.client = FakeClient()
-    count = asyncio.run(controller.scan_history(object()))
-
-    assert count == 1
+    assert asyncio.run(controller.scan_history(object())) == 1
     assert delays["n"] == 1
 
 
@@ -252,98 +230,84 @@ class FakeSession:
 def use_fake_http(monkeypatch, responses):
     FakeSession.responses = responses
     FakeSession.posts = 0
-    monkeypatch.setattr(tg2ds.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(botmod.aiohttp, "ClientSession", FakeSession)
 
 
 def test_rate_limit_honours_retry_after(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
     sleeps = no_sleep(monkeypatch)
     use_fake_http(monkeypatch, [
         FakeResponse(429, '{"retry_after": 7}', {"Retry-After": "7"}),
         FakeResponse(204),
     ])
-
     file_path = tmp_path / "media.jpg"
     file_path.write_bytes(b"data")
-    result = asyncio.run(controller.send_to_discord(str(file_path)))
-
-    assert result == "ok"
+    assert asyncio.run(controller.send_to_discord(str(file_path))) == "ok"
     assert sleeps == [7]
     assert FakeSession.posts == 2
 
 
 def test_send_failure_returns_error_without_final_sleep(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch, send_retries=2)
+    controller, _, _ = make_controller(tmp_path, monkeypatch, send_retries=2)
     sleeps = no_sleep(monkeypatch)
     use_fake_http(monkeypatch, [FakeResponse(500, "server error")])
-
     file_path = tmp_path / "media.jpg"
     file_path.write_bytes(b"data")
-    result = asyncio.run(controller.send_to_discord(str(file_path)))
-
-    assert result == "error"
+    assert asyncio.run(controller.send_to_discord(str(file_path))) == "error"
     assert FakeSession.posts == 2
     assert sleeps == [1]
 
 
 def test_missing_webhook_does_not_mark_message_processed(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, bus, log = make_controller(tmp_path, monkeypatch)
     controller.config["discord"]["webhook_url"] = ""
-
     file_path = tmp_path / "media.jpg"
     file_path.write_bytes(b"data")
-    result = asyncio.run(controller.send_to_discord(str(file_path)))
-
-    assert result == "config"
+    assert asyncio.run(controller.send_to_discord(str(file_path))) == "config"
     assert controller.processed_messages == set()
+    assert any("webhook" in text for _, text in log.history())
 
 
 def test_progress_is_saved_after_successful_send(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
     no_sleep(monkeypatch)
     use_fake_http(monkeypatch, [FakeResponse(204)])
-
     message = FakeMessage(mid=42, media=FakeDocument(FakeDocData(size=1024)))
     asyncio.run(controller.process_message(message))
-
     assert controller.stats.total_sent == 1
     with open(controller.progress_file, encoding="utf-8") as handle:
-        saved = json.loads(handle.read())
+        saved = json.load(handle)
     assert "-100_42" in saved
     assert not os.listdir(controller.temp_folder)
 
 
 def test_secret_is_masked_in_error_text(tmp_path, monkeypatch):
-    controller = make_controller(tmp_path, monkeypatch)
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
     webhook = controller.config["discord"]["webhook_url"]
     text = controller._safe_error(RuntimeError(f"cannot post to {webhook}"))
-
     assert "token" not in text
     assert "http****" in text
 
 
-def test_retry_after_reads_json_body_when_header_missing():
-    controller = object.__new__(tg2ds.BotController)
-    assert controller._retry_after(FakeResponse(429, '{"retry_after": 3}'), '{"retry_after": 3}') == 3
+def test_retry_after_reads_json_body_when_header_missing(tmp_path, monkeypatch):
+    controller, _, _ = make_controller(tmp_path, monkeypatch)
+    assert controller._retry_after(FakeResponse(429, '{"retry_after": 3}'),
+                                   '{"retry_after": 3}') == 3
     assert controller._retry_after(FakeResponse(429, ""), "") == 5
 
 
-def test_gui_pump_applies_queued_updates():
-    gui = object.__new__(tg2ds.MoonlightGUI)
-    gui._queue = __import__("queue").Queue()
-    applied = []
+def test_temp_leftovers_are_cleaned_on_start(tmp_path, monkeypatch):
+    temp = tmp_path / "temp_media"
+    temp.mkdir()
+    (temp / "left.jpg").write_bytes(b"x")
+    controller, _, log = make_controller(tmp_path, monkeypatch)
+    assert controller.clean_temp_folder() == 0  # already cleaned in __init__
+    assert not (temp / "left.jpg").exists()
 
-    class Root:
-        def after(self, ms, callback):
-            pass
 
-    gui.root = Root()
-    gui._apply_log = lambda message, level="info": applied.append(("log", message))
-    gui._apply_stats = lambda stats: applied.append(("stats", stats["sent"]))
-
-    gui.log("hello")
-    gui.update_stats({"sent": 3})
-    gui._pump()
-
-    assert applied == [("log", "hello"), ("stats", 3)]
-    assert gui._queue.empty()
+def test_log_lines_are_forwarded_to_bus(tmp_path, monkeypatch):
+    controller, bus, _ = make_controller(tmp_path, monkeypatch, max_file_size_mb=1)
+    message = FakeMessage(media=FakeDocument(FakeDocData(size=5 * 1024 * 1024)))
+    asyncio.run(controller.process_message(message))
+    lines = drain(bus, LogLine)
+    assert lines and lines[-1].level == "WARNING"
