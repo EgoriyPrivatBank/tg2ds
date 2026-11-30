@@ -1,125 +1,94 @@
 # Карта проекта tg2ds
 
-Построена graphify (AST-проход) по состоянию ветки `chore/cleanup-and-release`,
-коммит-база `main` (`d5cf51e`). Сырые артефакты: `graphify-out/graph.json`,
-`graphify-out/graph.html`, `graphify-out/GRAPH_REPORT.md` (каталог не коммитится).
+Построена graphify (AST) по ветке `feature/new-gui` (v2.0.0, новый GUI).
+Сырые артефакты: `graphify-out/graph.json`, `graph.html`, `GRAPH_REPORT.md`
+(каталог в `.gitignore`).
 
-- 54 узла, 88 связей, 7 сообществ
-- 93 % связей извлечены из кода, 7 % — выведены
-- Циклов импорта нет
-- Покрытие: только код (`tg2ds.py`) и JSON-конфиги; `README.md` в граф не входил
-  (семантический проход намеренно пропущен — документация описана вручную ниже)
+- 398 узлов, 1052 связи, 12 сообществ, циклов импорта нет
+- Покрытие: 34 файла кода (`core/`, `gui/`, `tests/`, `tools/`, `main.py`)
 
 ## Что это
 
-Один модуль `tg2ds.py` (627 строк) — настольное приложение Windows: читает
-Telegram-канал и пересылает медиа в Discord через webhook. Всё приложение
-в одном файле, внешних пакетов проекта нет.
+Модульное приложение Windows: `core/` пересылает медиа из Telegram в Discord,
+`gui/` рисует интерфейс на CustomTkinter, темы лежат в `themes/`.
 
-## Точка входа и потоки данных
+## Граница логики и GUI
 
-```
-python tg2ds.py            python tg2ds.py -nogui
-        |                            |
-        v                            v
-     main()  ------------------>  BotController()
-        |                            |
-   tk.Tk() + MoonlightGUI            |
-        |                            |
-        +----> bot.start_bot() <-----+
-                    |
-                    v  (поток threading.Thread + новый asyncio loop)
-              run_bot()
-                    |
-      +-------------+--------------+
-      |                            |
-client.start()               iter_messages(channel, reverse=True)
-      |                            |
-get_entity(channel_url)      process_message(msg) -> download_media -> temp_media/
-      |                            |
-events.NewMessage  -------------> send_to_discord() -> aiohttp POST webhook
-                                   |
-                              delete_temp_file()
-                                   |
-                              progress.json  (atomic write)
-```
-
-## Классы и их роли
-
-| Элемент | Строки | Роль |
+| Слой | Модули | Правило |
 |---|---|---|
-| `safe_int`, `ensure_dir` | 28–36 | приведение к int, создание каталога |
-| `DEFAULT_CONFIG` | 41–60 | шаблон конфига: `telegram`, `discord`, `settings` |
-| `DEFAULT_THEME` | 62–73 | цвета Moonlight по умолчанию |
-| `Statistics` | 78–93 | счётчики: sent, suitable, skipped_size/error/duplicate |
-| `MoonlightGUI` | 98–241 | всё окно Tk: заголовок, статус, кнопки, лог, статистика |
-| `BotController` | 246–590 | конфиг, прогресс, клиент Telethon, цикл пересылки, потоки |
-| `main()` | 595–624 | разбор `-nogui`, старт GUI или консольного режима |
-| `DummyGUI` (внутри `main`) | 603–609 | заглушка интерфейса для `-nogui` |
-
-Ключевые методы `BotController`: `load_config`, `load_progress` / `save_progress`,
-`download_media`, `send_to_discord`, `process_message`, `run_bot`,
-`start_bot` / `stop_bot` / `restart_bot`.
+| Логика | `core/bot.py`, `core/bridge.py`, `core/auth.py` | не импортирует `tkinter`, `customtkinter`, `gui`, `PIL` (проверяется тестом) |
+| Данные | `core/config.py`, `core/theme.py`, `core/paths.py`, `core/statistics.py` | чистые функции, без потоков |
+| Связь | `core/events.py`, `core/logbus.py` | `EventBus` на `queue.Queue`: единственный канал core → gui |
+| Интерфейс | `gui/app.py`, `gui/screens/*`, `gui/widgets.py`, `gui/login_dialog.py` | знает про core, core про него — нет |
+| Точка входа | `main.py` | собирает контекст, выбирает GUI или `-nogui` |
 
 ## Потоки выполнения
 
-- **Главный поток** — Tk: `root.mainloop()`, обработка нажатий кнопок.
-- **Рабочий поток** — создаётся в `start_bot`, свой event loop (`asyncio.new_event_loop`),
-  внутри `run_bot`: подключение, сканирование истории, обработчик новых сообщений,
-  цикл ожидания `check_interval_seconds`.
-- GUI обновляется вызовами методов `MoonlightGUI` **напрямую из рабочего потока**
-  (см. `analysis.md`, риск high).
+```
+main.py
+ ├─ config.load(config.json) + ThemeStore.ensure_defaults()   (главный поток)
+ ├─ BotBridge ── поток "tg2ds-bot" ── свой asyncio loop ── BotController.run()
+ │                                                        │
+ │        events (queue)  ◄──────────────────────────────┘
+ └─ Application (Tk, главный поток) ── after(100) ── _pump() ── screens.on_event()
+                                                  ▲
+                              LoginDialog ◄──────┘  (AuthRequest → future → AuthPrompter)
+```
 
-## Файлы на диске
+- GUI никогда не блокируется: `start/stop/restart` только ставят флаг и создают поток.
+- Вход в Telegram: `AuthRequest` с `Future`, диалог возвращает телефон/код/пароль.
+- Ошибки идут в `LogBus` (кольцевой буфер + событие), трейсбек — только в stderr.
 
-| Файл | Направление | Примечание |
+## Модули
+
+| Файл | Роль | Ключевые элементы |
 |---|---|---|
-| `config.json` | чтение (+создание шаблона) | путь относительно текущего каталога процесса |
-| `moonlight_theme.json` | чтение (+создание) | путь относительно текущего каталога |
-| `progress.json` | чтение/запись | список ID, запись через `.tmp` + `os.replace` |
-| `progress.json.corrupt.<ts>` | запись | резервная копия повреждённого прогресса |
-| `session_name.session` | чтение/запись | создаётся Telethon |
-| `temp_media/` | запись/удаление | каталог создаётся в `BotController.__init__` |
+| `core/paths.py` | пути | `app_dir`, `app_path`, `resource_path`, `themes_dir` |
+| `core/config.py` | конфиг | `DEFAULT_CONFIG`, `SETTINGS_SPEC`, `load`, `update_settings`, `save_ui`, `normalize`, `validate_config` |
+| `core/theme.py` | темы | `DEFAULT_THEME` (28 ключей), `ThemeStore`, `merge_theme`, `contrast_ratio`, 3 встроенные темы |
+| `core/events.py` | шина | `EventBus`, события `StatusChanged`, `StatsUpdated`, `LogLine`, `CurrentMedia`, `LastCheck`, `AuthRequest`, `Stopped` |
+| `core/logbus.py` | журнал | `LogBus` (INFO/WARNING/ERROR + история) |
+| `core/statistics.py` | счётчики | `Statistics` |
+| `core/auth.py` | вход | `AuthPrompter` (GUI), `StdinPrompter` (консоль), `AuthCancelled` |
+| `core/bot.py` | пересылка | `BotController`: скачивание, отправка, прогресс, FloodWait, 429, размер |
+| `core/bridge.py` | поток | `BotBridge`: start/stop/restart/shutdown, event loop |
+| `gui/app.py` | окно | `Application`, `AppContext`: навигация, темы, `_pump`, геометрия |
+| `gui/widgets.py` | стиль | `Card`, `SectionTitle`, `Caption`, `PrimaryButton`, `StatTile`, `StatusDot`, `NavIcon`, `ui_font` |
+| `gui/screens/dashboard.py` | Главная | статус, кнопки, 6 плиток, текущий файл, последняя проверка |
+| `gui/screens/logs.py` | Лог | уровни, фильтр, очистка, копирование |
+| `gui/screens/settings.py` | Настройки | все поля конфига, подсказки, маскирование, сохранение |
+| `gui/screens/appearance.py` | Внешний вид | карточки тем, контраст, горячая перезагрузка, папка тем |
+| `gui/screens/about.py` | О программе | версия, ссылка, лицензия |
+| `gui/login_dialog.py` | Вход | телефон, код, 2FA через `Future` |
 
 ## Внешние зависимости
 
-| Пакет | Где используется | Комментарий |
+| Пакет | Где | Комментарий |
 |---|---|---|
-| `telethon` | `TelegramClient`, `events`, `MessageMediaPhoto/Document` | основной клиент Telegram |
-| `aiohttp` | `ClientSession`, `FormData` | отправка файла в webhook |
-| `Pillow` | `from PIL import Image, ImageTk` | **не используется** (мёртвый импорт) |
-| `aiofiles` | — | в коде отсутствует, но есть в `requirements.txt` |
-| `tkinter` | всё окно | стандартная библиотека |
-| `pyinstaller` | — | сборка, но лежит в runtime `requirements.txt` |
+| `telethon` | `core/bot.py`, `core/auth.py` | клиент, события, типы медиа |
+| `aiohttp` | `core/bot.py` | отправка файла в webhook |
+| `customtkinter` | `gui/*` | окно, скругления, состояния кнопок |
+| `pytest`, `ruff`, `Pillow`, `pyinstaller` | dev | тесты, линт, скриншоты, сборка |
 
 ## Ядро графа (god nodes)
 
-| Узел | Связей | Почему важно |
-|---|---|---|
-| `BotController` | 16 | центр: конфиг, сеть, прогресс, потоки |
-| `main()` | 14 | связывает GUI-режим и CLI-режим |
-| `MoonlightGUI` | 10 | все обновления интерфейса |
-| `Statistics` | 4 | данные для панели статистики |
-| `safe_int()` / `ensure_dir()` | 3 / 3 | хелперы, используемые в конфиге и на старте |
+| Узел | Связей |
+|---|---|
+| `Application` | — |
+| `BotController` | — |
+| `load()` | — |
+| `ui_font()` | — |
+| `PrimaryButton`, `Card`, `EventBus`, `ThemeStore` | — |
 
-`BotController` — главный мост между сообществами (betweenness 0.36): любое
-изменение в нём задевает конфиг, сеть, прогресс и жизненный цикл потоков.
+Точные числа — в `graphify-out/GRAPH_REPORT.md`; `Application` и `BotController` остаются
+двумя центрами: любое изменение в `BotController` задевает данные и сеть, в
+`Application` — все экраны.
 
-## Сообщества (модули по смыслу)
+## Как обновить карту
 
-| Сообщество | Состав | Роль |
-|---|---|---|
-| Пересылка медиа (бот) | `BotController`, `download_media`, `send_to_discord`, `process_message`, `run_bot`, `handler`, `save_progress`, `delete_temp_file` | основной цикл |
-| Интерфейс Moonlight | `MoonlightGUI`, `build_ui`, `load_theme`, `update_*`, `log`, `enable_controls` | окно и его обновления |
-| Жизненный цикл бота | `start_bot`, `stop_bot`, `restart_bot`, `run_loop` | потоки и остановка |
-| Конфиг и статистика | `load_config`, `Statistics`, `to_dict` | входные данные |
-| Режим без GUI (CLI) | `main`, `DummyGUI`, `argparse`, `tkinter`, `time` | запуск без окна |
-| Импорты и точка входа | модуль `tg2ds.py` и внешние пакеты | шапка файла |
-| Файловые хелперы | `ensure_dir`, `os` | мелкие утилиты |
+```powershell
+graphify update .
+graphify export html
+```
 
-## Ограничения карты
-
-- Семантический проход по документации не выполнялся: `README.md` описан вручную.
-- 20 связей ведут на внешние узлы (`aiohttp`, `telethon`, stdlib) — это ожидаемые
-  ссылки на библиотеки, а не обрывки графа.
-- Узлы `.pyc`-сборок и скомпилированных exe в граф не входят.
+`docs/project-map.md` обновляется вручную по `graphify-out/GRAPH_REPORT.md`.

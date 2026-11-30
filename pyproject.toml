@@ -9,9 +9,5 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE"]
 # try/except/pass is clearer than contextlib.suppress at these few call sites
 ignore = ["SIM105"]
 
-[tool.ruff.lint.per-file-ignores]
-# Tk widget construction lines are long by nature; wrapping them hurts readability
-"tg2ds.py" = ["E501"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
