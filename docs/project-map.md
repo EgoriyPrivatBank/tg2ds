@@ -1,125 +1,104 @@
 # Карта проекта tg2ds
 
-Построена graphify (AST-проход) по состоянию ветки `chore/cleanup-and-release`,
-коммит-база `main` (`d5cf51e`). Сырые артефакты: `graphify-out/graph.json`,
-`graphify-out/graph.html`, `graphify-out/GRAPH_REPORT.md` (каталог не коммитится).
+Построена graphify (AST) по ветке `feature/new-gui` от `main` (`21316e0`, v1.0.0).
+Сырые артефакты: `graphify-out/graph.json`, `graph.html`, `GRAPH_REPORT.md` (каталог
+в `.gitignore`). Пересборка: см. раздел «Как обновить карту».
 
-- 54 узла, 88 связей, 7 сообществ
-- 93 % связей извлечены из кода, 7 % — выведены
+- 160 узлов, 313 связей, 7 сообществ
 - Циклов импорта нет
-- Покрытие: только код (`tg2ds.py`) и JSON-конфиги; `README.md` в граф не входил
-  (семантический проход намеренно пропущен — документация описана вручную ниже)
+- Покрытие: 6 файлов кода (`tg2ds.py`, `tests/*.py`, `*.json`, `pyproject.toml`);
+  документация описана вручную
 
 ## Что это
 
-Один модуль `tg2ds.py` (627 строк) — настольное приложение Windows: читает
-Telegram-канал и пересылает медиа в Discord через webhook. Всё приложение
-в одном файле, внешних пакетов проекта нет.
+Один модуль `tg2ds.py` (906 строк) — приложение Windows: читает Telegram-канал и
+пересылает медиа в Discord через webhook. GUI — `tkinter`.
 
-## Точка входа и потоки данных
+## Границы: логика / GUI
+
+Сейчас всё в одном файле, но зоны уже разделены по смыслу. Именно по этой границе
+будет разрезан проект на `core/` и `gui/`.
+
+| Зона | Что входит | Строки |
+|---|---|---|
+| Конфиг и пути | `app_dir`, `resource_path`, `app_path`, `DEFAULT_CONFIG`, `SETTINGS_SPEC`, `normalize_settings`, `validate_config`, `ConfigError`, `mask_secret` | 29–183 |
+| Модель | `Statistics` | 184–202 |
+| **GUI** | `MoonlightGUI` и его `_apply_*`, `_pump` | 204–375 |
+| **Логика** | `BotController`: клиент Telethon, скачивание, отправка, прогресс, потоки | 377–858 |
+| Точка входа | `main`, `DummyGUI`, argparse | 860–906 |
+
+Точки соприкосновения (их и надо заменить на интерфейс/очередь):
+
+1. `BotController.gui` — ссылка на объект GUI; вызовы `update_status`, `update_stats`,
+   `update_current_media`, `log`, `enable_controls` (через очередь, безопасно для потоков).
+2. Кнопки GUI → `bot.start_bot` / `stop_bot` / `restart_bot` напрямую.
+3. Тема: `MoonlightGUI.load_theme` читает JSON сам, логика о теме не знает.
+
+## Поток данных
 
 ```
-python tg2ds.py            python tg2ds.py -nogui
-        |                            |
-        v                            v
-     main()  ------------------>  BotController()
-        |                            |
-   tk.Tk() + MoonlightGUI            |
-        |                            |
-        +----> bot.start_bot() <-----+
-                    |
-                    v  (поток threading.Thread + новый asyncio loop)
-              run_bot()
-                    |
-      +-------------+--------------+
-      |                            |
-client.start()               iter_messages(channel, reverse=True)
-      |                            |
-get_entity(channel_url)      process_message(msg) -> download_media -> temp_media/
-      |                            |
-events.NewMessage  -------------> send_to_discord() -> aiohttp POST webhook
-                                   |
-                              delete_temp_file()
-                                   |
-                              progress.json  (atomic write)
+config.json -> BotController.load_config -> client (Telethon)
+                                            |
+                    iter_messages + NewMessage handler
+                                            |
+                              process_message -> download_media -> temp_media/
+                                            |
+                              send_to_discord (aiohttp POST webhook)
+                                            |
+                          progress.json (atomic) + события в GUI
 ```
 
-## Классы и их роли
+## Классы и роли
 
-| Элемент | Строки | Роль |
-|---|---|---|
-| `safe_int`, `ensure_dir` | 28–36 | приведение к int, создание каталога |
-| `DEFAULT_CONFIG` | 41–60 | шаблон конфига: `telegram`, `discord`, `settings` |
-| `DEFAULT_THEME` | 62–73 | цвета Moonlight по умолчанию |
-| `Statistics` | 78–93 | счётчики: sent, suitable, skipped_size/error/duplicate |
-| `MoonlightGUI` | 98–241 | всё окно Tk: заголовок, статус, кнопки, лог, статистика |
-| `BotController` | 246–590 | конфиг, прогресс, клиент Telethon, цикл пересылки, потоки |
-| `main()` | 595–624 | разбор `-nogui`, старт GUI или консольного режима |
-| `DummyGUI` (внутри `main`) | 603–609 | заглушка интерфейса для `-nogui` |
+| Элемент | Роль |
+|---|---|
+| `MoonlightGUI` | окно: заголовок, статус, 3 кнопки, «Текущее медиа», лог, статистика; очередь `_queue` + `_pump` |
+| `BotController` | конфиг, прогресс, клиент Telegram, цикл пересылки, потоки, закрытие loop |
+| `Statistics` | счётчики sent / suitable / skipped_size / skipped_error / skipped_duplicate |
+| `ConfigError` | ошибки конфига для показа пользователю |
 
-Ключевые методы `BotController`: `load_config`, `load_progress` / `save_progress`,
-`download_media`, `send_to_discord`, `process_message`, `run_bot`,
-`start_bot` / `stop_bot` / `restart_bot`.
-
-## Потоки выполнения
-
-- **Главный поток** — Tk: `root.mainloop()`, обработка нажатий кнопок.
-- **Рабочий поток** — создаётся в `start_bot`, свой event loop (`asyncio.new_event_loop`),
-  внутри `run_bot`: подключение, сканирование истории, обработчик новых сообщений,
-  цикл ожидания `check_interval_seconds`.
-- GUI обновляется вызовами методов `MoonlightGUI` **напрямую из рабочего потока**
-  (см. `analysis.md`, риск high).
-
-## Файлы на диске
-
-| Файл | Направление | Примечание |
-|---|---|---|
-| `config.json` | чтение (+создание шаблона) | путь относительно текущего каталога процесса |
-| `moonlight_theme.json` | чтение (+создание) | путь относительно текущего каталога |
-| `progress.json` | чтение/запись | список ID, запись через `.tmp` + `os.replace` |
-| `progress.json.corrupt.<ts>` | запись | резервная копия повреждённого прогресса |
-| `session_name.session` | чтение/запись | создаётся Telethon |
-| `temp_media/` | запись/удаление | каталог создаётся в `BotController.__init__` |
-
-## Внешние зависимости
-
-| Пакет | Где используется | Комментарий |
-|---|---|---|
-| `telethon` | `TelegramClient`, `events`, `MessageMediaPhoto/Document` | основной клиент Telegram |
-| `aiohttp` | `ClientSession`, `FormData` | отправка файла в webhook |
-| `Pillow` | `from PIL import Image, ImageTk` | **не используется** (мёртвый импорт) |
-| `aiofiles` | — | в коде отсутствует, но есть в `requirements.txt` |
-| `tkinter` | всё окно | стандартная библиотека |
-| `pyinstaller` | — | сборка, но лежит в runtime `requirements.txt` |
-
-## Ядро графа (god nodes)
-
-| Узел | Связей | Почему важно |
-|---|---|---|
-| `BotController` | 16 | центр: конфиг, сеть, прогресс, потоки |
-| `main()` | 14 | связывает GUI-режим и CLI-режим |
-| `MoonlightGUI` | 10 | все обновления интерфейса |
-| `Statistics` | 4 | данные для панели статистики |
-| `safe_int()` / `ensure_dir()` | 3 / 3 | хелперы, используемые в конфиге и на старте |
-
-`BotController` — главный мост между сообществами (betweenness 0.36): любое
-изменение в нём задевает конфиг, сеть, прогресс и жизненный цикл потоков.
-
-## Сообщества (модули по смыслу)
+## Сообщества графа
 
 | Сообщество | Состав | Роль |
 |---|---|---|
-| Пересылка медиа (бот) | `BotController`, `download_media`, `send_to_discord`, `process_message`, `run_bot`, `handler`, `save_progress`, `delete_temp_file` | основной цикл |
-| Интерфейс Moonlight | `MoonlightGUI`, `build_ui`, `load_theme`, `update_*`, `log`, `enable_controls` | окно и его обновления |
-| Жизненный цикл бота | `start_bot`, `stop_bot`, `restart_bot`, `run_loop` | потоки и остановка |
-| Конфиг и статистика | `load_config`, `Statistics`, `to_dict` | входные данные |
-| Режим без GUI (CLI) | `main`, `DummyGUI`, `argparse`, `tkinter`, `time` | запуск без окна |
-| Импорты и точка входа | модуль `tg2ds.py` и внешние пакеты | шапка файла |
-| Файловые хелперы | `ensure_dir`, `os` | мелкие утилиты |
+| GUI Moonlight | `MoonlightGUI`, `build_ui`, `_apply_*`, `_pump` | интерфейс |
+| Конфиг и прогресс | `BotController`, `load_config`, `normalize_settings`, `Statistics` | входные данные |
+| Пути и точка входа | `app_dir`, `app_path`, `main`, `DummyGUI` | запуск |
+| Тесты конфигурации | `test_*` в `tests/test_config.py` | проверка конфига |
+| Тестовые заглушки | `FakeMessage`, `FakePhoto`, `FakeDocument`, `FakeResponse` | сеть/Telegram без сети |
+| Заглушка GUI | `FakeGUI` | проверка событий |
+| Заглушка HTTP | `FakeSession`, `FakeResponse` | проверка отправки |
 
-## Ограничения карты
+## Ядро графа (god nodes)
 
-- Семантический проход по документации не выполнялся: `README.md` описан вручную.
-- 20 связей ведут на внешние узлы (`aiohttp`, `telethon`, stdlib) — это ожидаемые
-  ссылки на библиотеки, а не обрывки графа.
-- Узлы `.pyc`-сборок и скомпилированных exe в граф не входят.
+| Узел | Связей |
+|---|---|
+| `BotController` | 38 |
+| `MoonlightGUI` | 16 |
+| `make_controller()` | 15 |
+| `main()` | 15 |
+| `write_config()` | 10 |
+| `FakeMessage` | 10 |
+
+`BotController` — единственный мост между конфигом, сетью, прогрессом и GUI: любая
+правка в нём задевает все зоны. Поэтому при переписывании GUI логика переносится
+без изменений, а связь идёт только через события.
+
+## Внешние зависимости
+
+| Пакет | Где | Комментарий |
+|---|---|---|
+| `telethon` | клиент, события, типы медиа | основной клиент |
+| `aiohttp` | `ClientSession`, `FormData` | отправка файла |
+| `tkinter` | всё окно | стандартная библиотека |
+| `pytest`, `ruff`, `pyinstaller` | dev/build | в `requirements-dev.txt` |
+
+## Как обновить карту
+
+```powershell
+# из корня репозитория
+graphify update .
+graphify export html
+```
+
+`docs/project-map.md` обновляется вручную по `graphify-out/GRAPH_REPORT.md`.
