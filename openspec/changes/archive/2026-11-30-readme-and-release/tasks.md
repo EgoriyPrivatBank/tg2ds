@@ -24,6 +24,6 @@
 
 ## 4. Публикация (этап 3)
 
-- [ ] 4.1 Записать итоги в `implementation-notes.md` и архивировать change — проверка: `openspec validate --all`
-- [ ] 4.2 Push `chore/readme-and-release`, создать PR — проверка: `gh pr view` показывает PR, `main` не тронут
-- [ ] 4.3 Подготовить локально артефакты релиза (exe, zip, SHA256), не публикуя — проверка: файлы существуют и хеши совпадают
+- [x] 4.1 Записать итоги в `implementation-notes.md` и архивировать change — проверка: `openspec validate --all`
+- [x] 4.2 Push `chore/readme-and-release`, создать PR — проверка: `gh pr view` показывает PR, `main` не тронут
+- [x] 4.3 Подготовить локально артефакты релиза (exe, zip, SHA256), не публикуя — проверка: файлы существуют и хеши совпадают
