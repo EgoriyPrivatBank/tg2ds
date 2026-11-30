@@ -3,6 +3,7 @@
 import datetime
 import os
 import platform
+import threading
 import tkinter.messagebox as messagebox
 from dataclasses import dataclass, field
 
@@ -248,9 +249,21 @@ class Application(ctk.CTk):
         self.screens["dashboard"].refresh()
 
     def on_restart(self):
-        if self.bridge.running:
-            self.bridge.stop(wait=True)
-        self.on_start()
+        # stop(wait=True) joins the worker thread; running it in the Tk thread would
+        # freeze the window for up to 15 s, so the whole restart happens off-thread.
+        if getattr(self, "_restarting", False):
+            return
+        self._restarting = True
+        self.bot_state["status"] = "connecting"
+        self.screens["dashboard"].refresh()
+
+        def worker():
+            try:
+                self.bridge.restart()
+            finally:
+                self._restarting = False
+
+        threading.Thread(target=worker, daemon=True, name="tg2ds-restart").start()
 
     def save_settings(self, fields):
         problems = configmod.update_settings(self.config_path, fields)
