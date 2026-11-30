@@ -4,5 +4,8 @@
 pytest>=7
 ruff>=0.6
 
+# dev tooling: screenshots and app.ico generation
+Pillow>=10
+
 # Windows build
 pyinstaller>=6

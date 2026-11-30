@@ -80,10 +80,10 @@ BOM допускается.
 ## Запуск
 
 ```powershell
-.venv\Scripts\python tg2ds.py            # с окном
-.venv\Scripts\python tg2ds.py -nogui     # только консоль (сервер, планировщик)
-.venv\Scripts\python tg2ds.py --config D:\bots\config.json
-.venv\Scripts\python tg2ds.py --version
+.venv\Scripts\python main.py               # с окном
+.venv\Scripts\python main.py -nogui        # только консоль (сервер, планировщик)
+.venv\Scripts\python main.py --config D:\bots\config.json
+.venv\Scripts\python main.py --version
 ```
 
 Первый вход в Telegram интерактивный: в терминале приложение спросит телефон, код
@@ -107,10 +107,46 @@ BOM допускается.
 В собранном `.exe` эти файлы лежат рядом с `.exe`, а не в каталоге запуска.
 Встроенная тема читается из ресурсов сборки, пользовательская копия — рядом с `.exe`.
 
-## Тема
+## Интерфейс и темы
 
-Цвета берутся из `moonlight_theme.json`. Отсутствующие ключи заменяются значениями по
-умолчанию, лишние игнорируются. Изменения применяются после перезапуска.
+Окно состоит из пяти экранов: **Главная** (статус, Старт/Стоп, канал, счётчики, текущий
+файл, время последней проверки), **Лог** (уровни INFO/WARNING/ERROR, фильтр, очистка,
+копирование), **Настройки** (все поля `config.json`, подсказки, скрытые `api_hash` и
+`webhook_url`, сохранение), **Внешний вид** (список тем, перезагрузка, папка тем) и
+**О программе** (версия, ссылка на репозиторий).
+
+Первый вход в Telegram выполняется диалогом: телефон → код → пароль 2FA. Консоль не нужна.
+
+### Темы
+
+Темы лежат в папке `themes/` **рядом с программой** (рядом с `.exe`), в обычном JSON.
+Правьте файл в блокноте и нажмите «Внешний вид → Перезагрузить тему» — перезапуск
+не нужен. Выбранная тема сохраняется в `config.json` как `"ui": {"theme": "light"}`.
+
+| Тема | Файл |
+|---|---|
+| тёмная (по умолчанию) | `themes/moonlight.json` |
+| светлая | `themes/light.json` |
+| контрастная | `themes/contrast.json` |
+
+Старые десять ключей `moonlight_theme.json` (`bg`, `bg_secondary`, `accent`, `highlight`,
+`text`, `text_dim`, `success`, `warning`, `error`, `panel_radius`) работают как раньше.
+Полная таблица всех ключей — в [themes/README.md](themes/README.md).
+
+Если папки `themes/` нет, программа создаёт её и кладёт три темы сама; встроенная тема
+остаётся запасной, если файл не читается.
+
+| Главная | Лог |
+|---|---|
+| ![Главная](docs/screenshots/moonlight-dashboard.png) | ![Лог](docs/screenshots/moonlight-logs.png) |
+
+| Настройки | Внешний вид |
+|---|---|
+| ![Настройки](docs/screenshots/moonlight-settings.png) | ![Внешний вид](docs/screenshots/light-appearance.png) |
+
+| Контрастная тема |
+|---|
+| ![Контраст](docs/screenshots/contrast-dashboard.png) |
 
 ## Тесты и линт
 
@@ -124,7 +160,7 @@ BOM допускается.
 ## Сборка `.exe` (Windows)
 
 ```powershell
-.venv\Scripts\pyinstaller --onefile --name tg2ds --add-data "moonlight_theme.json;." tg2ds.py
+.venv\Scripts\pyinstaller --onefile --windowed --name tg2ds --icon app.ico --collect-all customtkinter --add-data "config.example.json;." main.py
 Get-FileHash dist\tg2ds.exe -Algorithm SHA256
 ```
 
@@ -175,12 +211,12 @@ MIT, см. [LICENSE](LICENSE).
 ## English summary
 
 Telegram → Discord media forwarder with a Moonlight-themed Tk GUI and a `-nogui` mode.
-Single-module Python app; needs `telethon` and `aiohttp`.
+Modular Python app (`core/` + `gui/`); needs `telethon`, `aiohttp` and `customtkinter`.
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python tg2ds.py
+.venv\Scripts\python main.py
 ```
 
 Fill in `config.json` (created from `config.example.json` on first run): `api_id`,

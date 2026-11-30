@@ -1,102 +1,92 @@
 # Карта проекта tg2ds
 
-Построена graphify (AST) по ветке `feature/new-gui` от `main` (`21316e0`, v1.0.0).
-Сырые артефакты: `graphify-out/graph.json`, `graph.html`, `GRAPH_REPORT.md` (каталог
-в `.gitignore`). Пересборка: см. раздел «Как обновить карту».
+Построена graphify (AST) по ветке `feature/new-gui` (v2.0.0, новый GUI).
+Сырые артефакты: `graphify-out/graph.json`, `graph.html`, `GRAPH_REPORT.md`
+(каталог в `.gitignore`).
 
-- 160 узлов, 313 связей, 7 сообществ
-- Циклов импорта нет
-- Покрытие: 6 файлов кода (`tg2ds.py`, `tests/*.py`, `*.json`, `pyproject.toml`);
-  документация описана вручную
+- 398 узлов, 1052 связи, 12 сообществ, циклов импорта нет
+- Покрытие: 34 файла кода (`core/`, `gui/`, `tests/`, `tools/`, `main.py`)
 
 ## Что это
 
-Один модуль `tg2ds.py` (906 строк) — приложение Windows: читает Telegram-канал и
-пересылает медиа в Discord через webhook. GUI — `tkinter`.
+Модульное приложение Windows: `core/` пересылает медиа из Telegram в Discord,
+`gui/` рисует интерфейс на CustomTkinter, темы лежат в `themes/`.
 
-## Границы: логика / GUI
+## Граница логики и GUI
 
-Сейчас всё в одном файле, но зоны уже разделены по смыслу. Именно по этой границе
-будет разрезан проект на `core/` и `gui/`.
-
-| Зона | Что входит | Строки |
+| Слой | Модули | Правило |
 |---|---|---|
-| Конфиг и пути | `app_dir`, `resource_path`, `app_path`, `DEFAULT_CONFIG`, `SETTINGS_SPEC`, `normalize_settings`, `validate_config`, `ConfigError`, `mask_secret` | 29–183 |
-| Модель | `Statistics` | 184–202 |
-| **GUI** | `MoonlightGUI` и его `_apply_*`, `_pump` | 204–375 |
-| **Логика** | `BotController`: клиент Telethon, скачивание, отправка, прогресс, потоки | 377–858 |
-| Точка входа | `main`, `DummyGUI`, argparse | 860–906 |
+| Логика | `core/bot.py`, `core/bridge.py`, `core/auth.py` | не импортирует `tkinter`, `customtkinter`, `gui`, `PIL` (проверяется тестом) |
+| Данные | `core/config.py`, `core/theme.py`, `core/paths.py`, `core/statistics.py` | чистые функции, без потоков |
+| Связь | `core/events.py`, `core/logbus.py` | `EventBus` на `queue.Queue`: единственный канал core → gui |
+| Интерфейс | `gui/app.py`, `gui/screens/*`, `gui/widgets.py`, `gui/login_dialog.py` | знает про core, core про него — нет |
+| Точка входа | `main.py` | собирает контекст, выбирает GUI или `-nogui` |
 
-Точки соприкосновения (их и надо заменить на интерфейс/очередь):
-
-1. `BotController.gui` — ссылка на объект GUI; вызовы `update_status`, `update_stats`,
-   `update_current_media`, `log`, `enable_controls` (через очередь, безопасно для потоков).
-2. Кнопки GUI → `bot.start_bot` / `stop_bot` / `restart_bot` напрямую.
-3. Тема: `MoonlightGUI.load_theme` читает JSON сам, логика о теме не знает.
-
-## Поток данных
+## Потоки выполнения
 
 ```
-config.json -> BotController.load_config -> client (Telethon)
-                                            |
-                    iter_messages + NewMessage handler
-                                            |
-                              process_message -> download_media -> temp_media/
-                                            |
-                              send_to_discord (aiohttp POST webhook)
-                                            |
-                          progress.json (atomic) + события в GUI
+main.py
+ ├─ config.load(config.json) + ThemeStore.ensure_defaults()   (главный поток)
+ ├─ BotBridge ── поток "tg2ds-bot" ── свой asyncio loop ── BotController.run()
+ │                                                        │
+ │        events (queue)  ◄──────────────────────────────┘
+ └─ Application (Tk, главный поток) ── after(100) ── _pump() ── screens.on_event()
+                                                  ▲
+                              LoginDialog ◄──────┘  (AuthRequest → future → AuthPrompter)
 ```
 
-## Классы и роли
+- GUI никогда не блокируется: `start/stop/restart` только ставят флаг и создают поток.
+- Вход в Telegram: `AuthRequest` с `Future`, диалог возвращает телефон/код/пароль.
+- Ошибки идут в `LogBus` (кольцевой буфер + событие), трейсбек — только в stderr.
 
-| Элемент | Роль |
-|---|---|
-| `MoonlightGUI` | окно: заголовок, статус, 3 кнопки, «Текущее медиа», лог, статистика; очередь `_queue` + `_pump` |
-| `BotController` | конфиг, прогресс, клиент Telegram, цикл пересылки, потоки, закрытие loop |
-| `Statistics` | счётчики sent / suitable / skipped_size / skipped_error / skipped_duplicate |
-| `ConfigError` | ошибки конфига для показа пользователю |
+## Модули
 
-## Сообщества графа
-
-| Сообщество | Состав | Роль |
+| Файл | Роль | Ключевые элементы |
 |---|---|---|
-| GUI Moonlight | `MoonlightGUI`, `build_ui`, `_apply_*`, `_pump` | интерфейс |
-| Конфиг и прогресс | `BotController`, `load_config`, `normalize_settings`, `Statistics` | входные данные |
-| Пути и точка входа | `app_dir`, `app_path`, `main`, `DummyGUI` | запуск |
-| Тесты конфигурации | `test_*` в `tests/test_config.py` | проверка конфига |
-| Тестовые заглушки | `FakeMessage`, `FakePhoto`, `FakeDocument`, `FakeResponse` | сеть/Telegram без сети |
-| Заглушка GUI | `FakeGUI` | проверка событий |
-| Заглушка HTTP | `FakeSession`, `FakeResponse` | проверка отправки |
-
-## Ядро графа (god nodes)
-
-| Узел | Связей |
-|---|---|
-| `BotController` | 38 |
-| `MoonlightGUI` | 16 |
-| `make_controller()` | 15 |
-| `main()` | 15 |
-| `write_config()` | 10 |
-| `FakeMessage` | 10 |
-
-`BotController` — единственный мост между конфигом, сетью, прогрессом и GUI: любая
-правка в нём задевает все зоны. Поэтому при переписывании GUI логика переносится
-без изменений, а связь идёт только через события.
+| `core/paths.py` | пути | `app_dir`, `app_path`, `resource_path`, `themes_dir` |
+| `core/config.py` | конфиг | `DEFAULT_CONFIG`, `SETTINGS_SPEC`, `load`, `update_settings`, `save_ui`, `normalize`, `validate_config` |
+| `core/theme.py` | темы | `DEFAULT_THEME` (28 ключей), `ThemeStore`, `merge_theme`, `contrast_ratio`, 3 встроенные темы |
+| `core/events.py` | шина | `EventBus`, события `StatusChanged`, `StatsUpdated`, `LogLine`, `CurrentMedia`, `LastCheck`, `AuthRequest`, `Stopped` |
+| `core/logbus.py` | журнал | `LogBus` (INFO/WARNING/ERROR + история) |
+| `core/statistics.py` | счётчики | `Statistics` |
+| `core/auth.py` | вход | `AuthPrompter` (GUI), `StdinPrompter` (консоль), `AuthCancelled` |
+| `core/bot.py` | пересылка | `BotController`: скачивание, отправка, прогресс, FloodWait, 429, размер |
+| `core/bridge.py` | поток | `BotBridge`: start/stop/restart/shutdown, event loop |
+| `gui/app.py` | окно | `Application`, `AppContext`: навигация, темы, `_pump`, геометрия |
+| `gui/widgets.py` | стиль | `Card`, `SectionTitle`, `Caption`, `PrimaryButton`, `StatTile`, `StatusDot`, `NavIcon`, `ui_font` |
+| `gui/screens/dashboard.py` | Главная | статус, кнопки, 6 плиток, текущий файл, последняя проверка |
+| `gui/screens/logs.py` | Лог | уровни, фильтр, очистка, копирование |
+| `gui/screens/settings.py` | Настройки | все поля конфига, подсказки, маскирование, сохранение |
+| `gui/screens/appearance.py` | Внешний вид | карточки тем, контраст, горячая перезагрузка, папка тем |
+| `gui/screens/about.py` | О программе | версия, ссылка, лицензия |
+| `gui/login_dialog.py` | Вход | телефон, код, 2FA через `Future` |
 
 ## Внешние зависимости
 
 | Пакет | Где | Комментарий |
 |---|---|---|
-| `telethon` | клиент, события, типы медиа | основной клиент |
-| `aiohttp` | `ClientSession`, `FormData` | отправка файла |
-| `tkinter` | всё окно | стандартная библиотека |
-| `pytest`, `ruff`, `pyinstaller` | dev/build | в `requirements-dev.txt` |
+| `telethon` | `core/bot.py`, `core/auth.py` | клиент, события, типы медиа |
+| `aiohttp` | `core/bot.py` | отправка файла в webhook |
+| `customtkinter` | `gui/*` | окно, скругления, состояния кнопок |
+| `pytest`, `ruff`, `Pillow`, `pyinstaller` | dev | тесты, линт, скриншоты, сборка |
+
+## Ядро графа (god nodes)
+
+| Узел | Связей |
+|---|---|
+| `Application` | — |
+| `BotController` | — |
+| `load()` | — |
+| `ui_font()` | — |
+| `PrimaryButton`, `Card`, `EventBus`, `ThemeStore` | — |
+
+Точные числа — в `graphify-out/GRAPH_REPORT.md`; `Application` и `BotController` остаются
+двумя центрами: любое изменение в `BotController` задевает данные и сеть, в
+`Application` — все экраны.
 
 ## Как обновить карту
 
 ```powershell
-# из корня репозитория
 graphify update .
 graphify export html
 ```
