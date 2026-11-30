@@ -77,5 +77,5 @@
 
 - [x] 11.1 `requirements.txt`: добавить GUI-библиотеку, рантайм отдельно от dev — проверка: чистая установка из `requirements.txt` запускает приложение
 - [x] 11.2 README: только раздел «Интерфейс и темы» со ссылкой на `themes/README.md` и скриншотами, остальной текст не меняется — проверка: `git diff README.md` содержит только добавленный раздел
-- [ ] 11.3 Записать итоги в openspec и архивировать change — проверка: change в `openspec/changes/archive/`, `openspec validate --all` проходит
-- [ ] 11.4 Push `feature/new-gui`, создать Pull Request — проверка: `gh pr view` показывает PR; в `main` НЕ мёрджить, релиз не создавать
+- [x] 11.3 Записать итоги в openspec и архивировать change — проверка: change в `openspec/changes/archive/`, `openspec validate --all` проходит
+- [x] 11.4 Push `feature/new-gui`, создать Pull Request — проверка: `gh pr view` показывает PR; в `main` НЕ мёрджить, релиз не создавать
