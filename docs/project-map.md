@@ -1,6 +1,7 @@
 # Карта проекта tg2ds
 
-Построена graphify (AST) по ветке `feature/new-gui` (v2.0.0, новый GUI).
+Построена graphify (AST) по ветке `chore/readme-and-release`, база — `main` (`8e73742`,
+v2.0.0 с новым GUI).
 Сырые артефакты: `graphify-out/graph.json`, `graph.html`, `GRAPH_REPORT.md`
 (каталог в `.gitignore`).
 
@@ -45,7 +46,7 @@ main.py
 |---|---|---|
 | `core/paths.py` | пути | `app_dir`, `app_path`, `resource_path`, `themes_dir` |
 | `core/config.py` | конфиг | `DEFAULT_CONFIG`, `SETTINGS_SPEC`, `load`, `update_settings`, `save_ui`, `normalize`, `validate_config` |
-| `core/theme.py` | темы | `DEFAULT_THEME` (28 ключей), `ThemeStore`, `merge_theme`, `contrast_ratio`, 3 встроенные темы |
+| `core/theme.py` | темы | `DEFAULT_THEME` (33 ключа), `ThemeStore`, `merge_theme`, `contrast_ratio`, 3 встроенные темы |
 | `core/events.py` | шина | `EventBus`, события `StatusChanged`, `StatsUpdated`, `LogLine`, `CurrentMedia`, `LastCheck`, `AuthRequest`, `Stopped` |
 | `core/logbus.py` | журнал | `LogBus` (INFO/WARNING/ERROR + история) |
 | `core/statistics.py` | счётчики | `Statistics` |
@@ -74,11 +75,14 @@ main.py
 
 | Узел | Связей |
 |---|---|
-| `Application` | — |
-| `BotController` | — |
-| `load()` | — |
-| `ui_font()` | — |
-| `PrimaryButton`, `Card`, `EventBus`, `ThemeStore` | — |
+| `Application` | 39 |
+| `BotController` | 33 |
+| `load()` | 24 |
+| `ui_font()` | 24 |
+| `PrimaryButton` | 22 |
+| `Card` | 21 |
+| `EventBus`, `ThemeStore` | 20 |
+| `BotBridge` | 15 |
 
 Точные числа — в `graphify-out/GRAPH_REPORT.md`; `Application` и `BotController` остаются
 двумя центрами: любое изменение в `BotController` задевает данные и сеть, в
